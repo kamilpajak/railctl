@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Stop a service-mode CV value from being reported as a fact when nothing established that it is the decoder's. Today one `63 14` reply becomes `status: ok` with no further check (`src/railctl/station/programming.py:1197-1207`). This plan adds an opt-in confirmation - a second read of the same CV in the same session, separated from the first by a read of a different CV - whose disagreement is UNKNOWN with its own `error.code`, `cv_read_unconfirmed`. It also changes, always on, the one place where a single read already decides something irreversible-looking: a `cv write` read-back that disagrees with the written value is re-read, confirmed, before the write is called failed. It ends with a read-only hardware test for the PIKO SmartDecoder XP5 that measures whether the YD7010 ever reports a wrong byte at all, and a decision gate that uses that measurement to set the defaults.
+**Goal:** Stop a service-mode CV value from being reported as a fact when nothing established that it is the decoder's. Today one `63 14` reply becomes `status: ok` with no further check (`src/railctl/station/programming.py:1197-1207`). This plan adds an opt-in confirmation - a second read of the same CV in the same session, separated from the first by a read of a different CV - whose disagreement is UNKNOWN with its own `error.code`, `cv_read_unconfirmed`. It also changes, always on, the one place where a single read already decides something irreversible-looking: a `cv write` read-back that disagrees with the written value is re-read, confirmed, before the write is called failed - and if the confirmed re-read does not agree with that read-back, the write is neither failed nor verified but UNKNOWN (`cv_read_unconfirmed`). It ends with a read-only hardware test for the PIKO SmartDecoder XP5 that measures whether the YD7010 ever reports a wrong byte at all, and a decision gate that uses that measurement to set the defaults.
 
 **Architecture:** The switch lives on `CvProgrammer` (`read_confirmation`, set through `Station.set_read_confirmation`), not in each command's call: every service read already funnels through `_read_in_open_session`, so a switch at that level covers by construction the reads no command names - CV31/CV32 page reads, a write's read-back, the first singleton read `cv_read_many` makes. A single `service_read` becomes read -> spacer -> read; `service_read_many` becomes two passes over the group in one session. Nothing below `station/` changes: XpressNet has no service-mode verify request a client could send instead (see "What is known"), so a second read is the only instrument available.
 
@@ -16,10 +16,10 @@ Every task's requirements implicitly include this section, and the project's `CL
 - **Where to run.** The repo lives in WSL. Run every command inside the worktree, e.g. `wsl -d ubuntu-24.04 -- bash -lc "cd ~/Developer/railctl-wt/<name> && uv run pytest"`. Anything with `$`, a loop or nested quotes goes into a script under `/tmp` first (PowerShell mangles `$` inside `bash -lc "..."`).
 - **State of the tree when this plan starts:** `main` at `573e788`. Measured on 2026-12-03 in a fresh worktree after `uv sync --frozen`: **`3253 passed, 2 skipped, 30 deselected`**.
 - **The three outcomes.** A confirmed value is `confirmed: true`; a value read once is `confirmed: null`; there is no `confirmed: false` - two reads that disagree raise `CvReadUnconfirmedError` and the row carries no value at all. `false` would hand back a value nobody can trust.
-- **`error.code` is the channel.** `cv_read_unconfirmed` is a new code, not a reuse of `decoder_no_ack` (the decoder DID answer) or `cv_verify` (nothing was written). It takes the domain-failure exit status like every programming error; it is not added to `EXIT_CODES` and not to `RETRYABLE_CODES` - a blind retry loop over an instrument that disagrees with itself can converge on a wrong value by chance, so the operator is meant to read `details.reads` first.
+- **`error.code` is the channel.** `cv_read_unconfirmed` is a new code, not a reuse of `decoder_no_ack` (the decoder DID answer) or `cv_verify` (nothing was written). It takes the domain-failure exit status like every programming error; it is not added to `EXIT_CODES` and not to `RETRYABLE_CODES` - a blind retry loop over an instrument that disagrees with itself can converge on a wrong value by chance, so the operator is meant to read the bytes first (`details.reads` on the error; `reads` and `unconfirmed_reason` on a `cv read` row, Task 5).
 - **Layering** (`tests/test_layering.py`): no framing bytes, port names, `socket` or words starting with `tty` under `station/` or `cli/`; no CV arithmetic outside `xbus/cv.py` (the spacer choice below is an equality test, not arithmetic); only `errors.py` defines `*Error` classes.
 - **Test-first.** Write the failing test, run it and see it fail for the named reason, implement, see it pass, lint, commit. **Commit before you mutate** (CLAUDE.md, "Proving a test is alive"): `git checkout -- <path>` restores HEAD, so an uncommitted fix is destroyed by its own mutation proof.
-- **Counts.** Every count below was MEASURED, not computed: the code in this plan was applied to a scratch worktree on 2026-12-03, run, mutated and discarded before the plan was committed. Tests that take the `bench`/`bench_factory` fixtures run twice (whole-frame and byte-at-a-time envelopes), which is why a file of 16 functions reports 31.
+- **Counts.** The counts below were MEASURED, not computed: the code in this plan was applied to a scratch worktree on 2026-12-03, run, mutated and discarded before the plan was committed. **Exception, after the 2026-12-03 review:** Task 2 was re-measured as revised; the review then changed code in Tasks 3-5 (the write read-back rule, the event that rule no longer needs, the `cv read` failed row), and every count from Task 3 on that depends on those changes is marked **(computed)** - derived from the measured ones, not run. Treat a mismatch on a **(computed)** count as a question about the arithmetic before you treat it as a regression, and replace the figure with the measured one when you execute. Tests that take the `bench`/`bench_factory` fixtures run twice (whole-frame and byte-at-a-time envelopes), which is why a file of 16 functions reports 31.
 - **Hardware.** Task 7's file is the only one that touches the station, it is deselected by default, it writes no CV, and it is run only after the plan announced in it has been read out to the owner and the owner has said go (memory: "Announce hardware tests").
 - Conventional Commits; commit trailer `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
 
@@ -29,7 +29,7 @@ Every task's requirements implicitly include this section, and the project's `CL
 
 When railctl reads a CV in service mode (`22 15`, `22 18`, `23 11`) and the YD7010 answers with a value, does anything establish that the value is right?
 
-On 2026-12-03 a PIKO SmartDecoder XP5 with a stay-alive capacitor acknowledged intermittently: CV1, CV7 and CV29 each failed with `61 13` and then answered on a retry, and CV251 read **0** once and `61 13` on the very next read (operator-reported; no bytes were captured). If the station builds a byte from bit-wise verifies and treats a missing acknowledgement as a 0 bit, an intermittent decoder yields a wrong byte reported as `ok` - the "broken instrument recorded as a fact" failure `CLAUDE.md` forbids. Nothing in railctl today would notice.
+On 2026-12-03, with a PIKO SmartDecoder XP5 with a stay-alive capacitor on the programming track, CV1, CV7 and CV29 each failed with `61 13` and then answered on a retry, and CV251 read **0** once and `61 13` on the very next read (operator-reported; no bytes were captured, and neither the tool used nor the spacing of the reads was recorded). That is a symptom, not a cause: the decoder acknowledging intermittently is one explanation, and the station's own inter-session gap - sessions opened within ~1.5-1.75 s of the previous close "fail wholesale with `61 13`" (`docs/probe-results.md`, "The session gap crosses invocations") - produces the same `61 13`-then-a-value pattern and is not excluded. If the station builds a byte from bit-wise verifies and treats a missing acknowledgement as a 0 bit, an intermittent decoder yields a wrong byte reported as `ok` - the "broken instrument recorded as a fact" failure `CLAUDE.md` forbids. Nothing in railctl today would notice.
 
 ### Known - measured on this bench, or read in source
 
@@ -49,8 +49,8 @@ On 2026-12-03 a PIKO SmartDecoder XP5 with a stay-alive capacitor acknowledged i
 ### Inferred - reasoning over the measurements above, not measured
 
 - **I1. The station does not run a bare "ask bit = 1; no ACK means 0" read.** If it did, K2's dead output would have read 0, not `61 13`. So it has *some* check that notices total silence: a final verify-byte, or asking each bit both ways, or a byte scan that fails when nothing acknowledges. This does NOT tell us what happens on a *partial* failure - one lost or one spurious acknowledgement inside an otherwise answered read - which is exactly the PIKO case. (Caveat: K3 is weaker evidence than K2, because whether the ZIMO acknowledges anything at all for CV100 is not measured.)
-- **I2. It is probably not a linear byte scan from 0.** Inside a session a read costs 1481-1788 ms (`docs/probe-results.md:1245-1252`) across all 77 curated CVs, whose values range from small addresses to CV8 = 145; a scan with one verify per candidate value would take seconds longer for the large ones. The record keeps the range, not a per-value table, so this is a reading of a summary, not a correlation. Stage 4 of the hardware test measures this on the PIKO directly instead of inferring it.
-- **I3. A stay-alive capacitor makes a *spurious* acknowledgement more likely than a lost one.** Charging current when the programming output comes on can exceed an ACK threshold; NMRA S-9.2.3 is why stations send a power-on cycle before measuring, and the YD7010's configuration tool exposes an "ACK delta current" and a power-stability delay (forum-level source, not on disk). A spurious acknowledgement lands on the EARLIEST verifies of a session - which is why the confirming read below is never the first read of its session.
+- **I2. It is probably not a linear byte scan from 0.** Every non-first read in a session costs 1481-1788 ms (`docs/probe-results.md:1249-1252`); the first read of a session costs 2947-3063 ms, and that population is left out here because its extra cost is the session's, not the value's. The 77 curated CVs' values range from small addresses to CV8 = 145; a scan with one verify per candidate value would take seconds longer for the large ones. The record keeps the two ranges, not a per-value table, and some of the large values (CV8, the CV31/CV32/CV29 singletons) fell in the first-of-session population - so this is a reading of a summary, not a correlation. Stage 4 of the hardware test measures this on the PIKO directly instead of inferring it.
+- **I3 - a HYPOTHESIS, with evidence against it.** A stay-alive capacitor could produce a *spurious* acknowledgement: charging current when the programming output comes on can exceed an ACK threshold. The sources are not on disk (NMRA S-9.2.3, on why stations send a power-on cycle before measuring; the YD7010's configuration tool, said on a forum to expose an "ACK delta current" and a power-stability delay), and nothing in `docs/probe-results.md` measures where in a session a spurious acknowledgement falls. **The only PIKO observation points the other way:** three of its four events (CV1, CV7, CV29) were `61 13` - acknowledgements missing, not spurious - and the fourth (CV251 = 0) is not known to be wrong. So "session-start artefact" is not an established failure mode of this decoder, and decision 2's ordering is cheap insurance against it, not a fix for a known mechanism. Hardware stages 3 and 5 record each read's position in its session, so Task 8 can confirm or drop I3.
 
 ### Unknown - and how this plan treats each
 
@@ -58,39 +58,49 @@ On 2026-12-03 a PIKO SmartDecoder XP5 with a stay-alive capacitor acknowledged i
 | --- | --- |
 | The YD7010's read algorithm (bit-wise or byte-wise; final verify or not; internal retries). YaMoRC does not document it. The docstring at `programming.py:990-993` says "the command station retries the decoder handshake internally" - that sentence was never measured. | Not assumed in either direction. Hardware stage 4 times reads against values; stage 2/3 count wrong values. |
 | Whether the station EVER reports a wrong byte as a value. | Hardware stages 2, 3 and 5. The decision gate (Task 8) sets defaults from the answer. |
-| Whether CV251 = 0 on the PIKO is wrong. A CV the decoder does not implement may read 0 (`docs/probe-results.md:1489-1493`). | Stage 3 repeats it; one value seen twice is not proof either, which is why stage 2 uses a KNOWN value. |
-| PIKO CV125 (ACK motor-current strength, 1-32, 0 = 10) - forum-level. | Read once in stage 3 and recorded. Never written by this plan. |
+| Whether CV251 = 0 on the PIKO is wrong. JMRI documents PIKO CV251 as the **energy buffer** (stay-alive) setting - read-only, default 132, bit 7 = on, bits 0-3 = buffer time (`~/src/JMRI/xml/decoders/piko/cv251-256_v5.1.xml:35`). On a decoder with that definition a 0 is a documented anomaly tied to the very stay-alive this plan suspects, not the ordinary silence-versus-zero ambiguity (`docs/probe-results.md:1489-1493`). But JMRI includes that file only from `Piko_SmartDecoder_XP5.1-G_Sound_v1.17.xml`; the other XP5.1 definitions stop at `cv240-250_v5.1.xml`, so whether it applies depends on the variant on the bench. | Stage 3 repeats it and records CV7 (and stage 2 CV8), with the article number if the operator knows it (`RAILCTL_CONFIRM_ARTICLE`), so the variant is known when CV251 is interpreted. One value seen twice is not proof either, which is why stage 2 uses a KNOWN value. |
+| PIKO CV125 on the XP5 - **meaning unverified.** A forum calls it "ACK motor-current strength, 1-32, 0 = 10". JMRI contradicts that for the XP4.1: `~/src/JMRI/xml/decoders/piko/cv124.129_v4.1.xml:57` defines CV125 as "Coupling option 2 / On time - coupling", value x 100 ms, default 10 - the same 10 as the forum's "0 = 10", so the two are easy to mix up. None of JMRI's `Piko_SmartDecoder_XP5.1*.xml` definitions defines CV125 at all. | Read once in stage 3 and recorded as "CV125 (meaning unverified)". Never written by this plan, and no write is proposed until a PIKO XP5 manual establishes what it is (see "Out of scope"). |
 
 ## Design decisions
 
-1. **The confirmation is a second read in the same session, separated by a read of a different CV.** Not a re-read straight after: K5 says a quietly failed request can be answered with the stored result, and the stored result of "read CV29" carries CV29's echo and value, so it would "agree" without the decoder being asked again. The rule the code enforces is general - *a confirming read is sent only when the last CV to answer in this session is a different CV* - and when it is not, a spacer is read first: **CV8, or CV7 when CV8 is the one being confirmed** (`CONFIRM_SPACER_CVS = (8, 7)`; read-only and mandatory on every NMRA decoder). A spacer that does not answer means no confirming read is made (`reason: spacer_unanswered`).
+1. **The confirmation is a second read in the same session, separated by a read of a different CV.** Not a re-read straight after: K5 says a quietly failed request can be answered with the stored result, and the stored result of "read CV29" carries CV29's echo and value, so it would "agree" without the decoder being asked again. That hazard is established for the `21 10`-polled Lenz opcodes (`docs/probe-results.md:696-701`); it is NOT measured for the Z21 reply (`23 11`), which arrives unsolicited without a poll (`:585`) and is the encoding this station resolves to in every recorded backup. The spacer is kept on the Z21 path as a precaution, at its cost (one extra read per single confirmed `cv read`, about 1.7 s on the ZIMO bench), not because the hazard was shown there. The rule the code enforces is general - *a confirming read is sent only when the last CV to answer in this session is a different CV* - and when it is not, a spacer is read first: **CV8, or CV7 when CV8 is the one being confirmed** (`CONFIRM_SPACER_CVS = (8, 7)`; read-only and mandatory on every NMRA decoder). A spacer that does not answer means no confirming read is made (`reason: spacer_unanswered`).
 
-2. **A group is confirmed in two passes, not CV by CV.** `service_read_many([a, b, c])` reads a, b, c, then a, b, c again in the same session. The CV before each confirming read is then normally a different one, so no spacer is spent, and **the confirming read is never the first read of the session** - so a session-start artefact (I3) cannot hit both reads. Outcomes are delivered during the second pass, in list order, once each.
+2. **A group is confirmed in two passes, not CV by CV.** `service_read_many([a, b, c])` reads a, b, c, then a, b, c again in the same session. The CV before each confirming read is then normally a different one, so no spacer is spent, and **the confirming read is never the first read of the session** - so a session-start artefact, if there is one (I3 is a hypothesis), cannot hit both reads. That is cheap insurance, not a fix for a known mechanism; two passes are chosen mainly because they spend no spacer. Outcomes are delivered during the second pass, in list order, once each.
 
-3. **What a disagreement is:** `CvReadUnconfirmedError`, `code = "cv_read_unconfirmed"`, `details = {"reads": [first, second_or_None], "reason": ...}` with `reason` one of `reads_disagreed`, `second_read_failed`, `spacer_unanswered`, `batch_ended` (an open set, constants in `errors.py`). No majority vote: a third read that sides with one of two disagreeing reads turns an unreliable instrument into a fact by counting, and that is the failure this exists to prevent. A batch-ending error (short, busy, dead link) is always reported as itself.
+3. **What a disagreement is:** `CvReadUnconfirmedError`, `code = "cv_read_unconfirmed"`, `details = {"reads": [first, second_or_None], "reason": ...}` with `reason` one of `reads_disagreed`, `second_read_failed`, `spacer_unanswered`, `batch_ended`, and `read_back_disagreed` for a write (decision 6) - an open set, constants in `errors.py`. No majority vote, anywhere: a third read that sides with one of two disagreeing reads turns an unreliable instrument into a fact by counting, and that is the failure this exists to prevent. The rule holds for a write's read-back too (decision 6), where the written value makes a vote look tempting. A batch-ending error (short, busy, dead link) is always reported as itself.
 
-4. **Does a matching second read prove anything if the failure is systematic? No, and the plan does not claim it does.** It catches errors that are intermittent (two independent reads must lose or gain the same acknowledgement in the same bit) and errors tied to session position (decision 2). It does NOT catch an error that is a property of the decoder-station pair for that CV - the same bit misjudged every time - because two reads made the same way agree on the same wrong byte. Only a **known value** catches that class, and only in the bits it exercises: PIKO CV8 = 162 = `1010 0010` tests bits 1, 5 and 7 as set and the other five as clear, never the reverse. That is what the hardware canary (stage 2) is for, and why a production canary is a follow-up rather than part of this plan: it needs a stored expectation per decoder (the backup's `decoder.manufacturer_id`, the doctor's D9), and two canaries whose bits are complementary to cover every bit in both states.
+4. **Does a matching second read prove anything if the failure is systematic? No, and the plan does not claim it does.** It catches errors that are intermittent (two independent reads must lose or gain the same acknowledgement in the same bit) and errors tied to session position (decision 2). It does NOT catch an error that is a property of the decoder-station pair for that CV - the same bit misjudged every time - because two reads made the same way agree on the same wrong byte. Only a **known value** catches that class, and only in the bits it exercises: PIKO CV8 = 162 = `1010 0010` tests bits 1, 5 and 7 as set and the other five as clear, never the reverse. That is what the hardware canary (stage 2) is for - and it only works if its expected value comes from outside the instrument: 162 is PIKO's NMRA manufacturer id (`~/src/JMRI/xml/decoderIndex.xml:124`), fixed in the test file, and a CV8 that reads something else consistently is the finding, never a constant to adjust. That is also why a production canary is a follow-up rather than part of this plan: it needs a stored expectation per decoder (the backup's `decoder.manufacturer_id`, the doctor's D9), and two canaries whose bits are complementary to cover every bit in both states.
 
-5. **Off by default, opt-in with `cv read --confirm-reads`.** K4 is a long record with no wrong value on the reference decoder, and confirmation doubles the cost of every read. The type keeps the doubt visible instead: an unconfirmed value is `confirmed: null`, which is "not checked", exactly as `verified: null` is for a write. The hardware test decides whether that stays (Task 8).
+5. **Off by default, opt-in with `cv read --confirm-reads`.** K4 is a long record with no wrong value on the reference decoder, and confirmation doubles the cost of every read. The type keeps the doubt visible instead: an unconfirmed value is `confirmed: null`, which is "not checked", exactly as `verified: null` is for a write. Three options were weighed, and the hardware test chooses between them (Task 8):
+   - **always confirm** - doubles every read on a bench that has never shown a wrong byte;
+   - **never confirm unless asked** - this plan's starting point, and it leaves the motivating case unprotected: the operator of 2026-12-03 passed no flag, so a plain `cv read 1,7,29,251` or `backup` on that PIKO would report every value `ok` with `confirmed: null` while the same session showed `61 13` after `61 13`;
+   - **confirm on evidence** - any service session that meets a `DecoderNoAckError`, or in which `_retry_once_for_unknown_gap` fires, switches confirmation on for the rest of the invocation and re-reads the CVs it has already read. Expected cost on the ZIMO bench: zero, since K4 shows no `61 13` there in normal operation (to be checked against the recorded runs before it is chosen). **Not built in this plan**, for one concrete reason: `service_read_many` already hands each outcome to `on_result` as it arrives, and `cv read` streams it, so "re-read what was already reported" needs a way to retract or hold a streamed row - a contract change for NDJSON output, not a flag. Task 8 decides between it and full default confirmation, and the follow-up plan designs the retraction if it wins.
 
-6. **A write's read-back is escalated always, at no cost when it agrees.** A single read-back that disagrees with the written value currently becomes `CvVerifyError` - "the decoder did not keep it" - on one read from the instrument in question. After this plan: if that read was not already confirmed, it is re-read with `confirm=True`; a confirmed different value is `CvVerifyError` as before (details unchanged); a confirmed match is `verified: true` plus a `cv.read_retracted` event naming the withdrawn read; a confirmation that fails is `cv_read_unconfirmed`. Every write measured on this bench agreed on its first read-back, so the success path is unchanged. This reaches `restore` too, which writes through `cv_write`. Known limit, recorded not fixed: a read-back that *agrees* is still one read, and a write of 0 is the weakest case, because 0 is the byte a total loss of acknowledgement would produce if the station had no check (I1 says it has one).
+6. **A write's read-back is escalated always, at no cost when it agrees - and the escalation never votes.** A single read-back that disagrees with the written value currently becomes `CvVerifyError` - "the decoder did not keep it" - on one read from the instrument in question. After this plan: if that read was not already confirmed, it is re-read with `confirm=True`, and the three reads are judged together:
+   - the confirmed re-read **agrees with the first read-back** (99, then 99 and 99, for a write of 145): three reads agree, the decoder holds 99 - `CvVerifyError` as before, `details` unchanged;
+   - the confirmed re-read **does not agree with the first read-back** - whether it matches the written value (99, then 145 and 145) or not (99, then 120 and 120): the instrument disagreed with itself on this CV, so whether the decoder kept the value is not established in either direction - `CvReadUnconfirmedError`, `reason: read_back_disagreed`, `details = {"reads": [99, 145, 145], "reason": ..., "wrote": 145}`. Never `verified: true`: two of three reads siding with the written value is the vote decision 3 rules out, and the written value is no tie-breaker - it is exactly the value a stale or echoed result could carry;
+   - the confirmation itself fails (disagreeing pair, silent spacer, `61 13`): its own `cv_read_unconfirmed`.
+   Every write measured on this bench agreed on its first read-back, so the success path is unchanged. **This does NOT reach `restore`:** restore writes with `verify=False` (`src/railctl/cli/commands/restore.py:768-775`), so `service_write` returns before the read-back, and restore verifies each stage itself with single `cv_read_many` reads (`_verify`) and decides skip-or-write from a single live probe (`restore.py:702`). Both of those are single-read decisions this plan leaves as they are - see "Out of scope". Known limit, recorded not fixed: a read-back that *agrees* is still one read, and a write of 0 is the weakest case, because 0 is the byte a total loss of acknowledgement would produce if the station had no check (I1 says it has one).
 
-7. **Cost.** On the ZIMO bench: a confirmed single `cv read` is three reads plus one session (about 6.4 s against 3.0 s); a confirmed group of eight costs about 1.7 s more per CV (backup: ~185 s -> ~320 s; a 1024-CV sweep: ~39 min -> ~68 min). On the PIKO, where one read takes 3-10 s, multiply accordingly. `cv read`'s 60 s sweep gate counts two reads per CV when confirming.
+7. **Cost.** On the ZIMO bench: a confirmed single `cv read` is three reads plus one session (about 6.4 s against 3.0 s); a confirmed group of eight costs about 1.7 s more per CV (backup: ~185 s -> ~320 s; a 1024-CV sweep: ~39 min -> ~68 min). On the PIKO no read has been timed (an earlier draft's "3-10 s" had no source and is withdrawn); stage 4 measures it, and the stage durations printed by Task 7 assume the ZIMO's ~3 s per single-read invocation until then. `cv read`'s 60 s sweep gate counts two reads per CV when confirming.
 
-8. **Scope.** This plan wires `cv read`. `backup` and `diff` are NOT wired yet, deliberately: a backup made with confirmation must say so in the file (a `railctl/backup/v1` field the reader tolerates), and that format change is worth making only if Task 8 says confirmation should be the default there. The doctor is unchanged: D5-D7 ask whether an encoding answers, which a misread value does not falsify; D9's identity CVs are the first candidate for the follow-up (six CVs, and `decoder_type` decides the CV144 lock).
+8. **Scope.** This plan wires `cv read`, and `cv write`'s own read-back. `backup`, `diff` and `restore` are NOT wired, and therefore do not publish `cv_read_unconfirmed` (Task 2's `_READ_CONFIRMATION_ONLY`): a code a command cannot raise is a branch its caller can never take. `backup` and `diff` are left deliberately: a backup made with confirmation must say so in the file (a `railctl/backup/v1` field the reader tolerates), and that format change is worth making only if Task 8 says confirmation should be the default there. The doctor is unchanged: D5-D7 ask whether an encoding answers, which a misread value does not falsify; D9's identity CVs are the first candidate for the follow-up (six CVs, and `decoder_type` decides the CV144 lock).
 
 ## File Structure
 
 ```
-src/railctl/errors.py                  CvReadUnconfirmedError + four REASON_* constants          (Task 2)
-src/railctl/cli/_meta.py               CV_PROGRAMMING_ERRORS gains the class (Task 2);
+src/railctl/errors.py                  CvReadUnconfirmedError + five REASON_* constants          (Task 2)
+src/railctl/cli/_meta.py               CV_PROGRAMMING_ERRORS gains the class, _READ_CONFIRMATION_ONLY
+                                       keeps it off backup/diff/restore (Task 2);
                                        CV_READ_CONFIRM_READS_OPT, on cv read's row (Task 5)
-src/railctl/station/types.py           CvResult.confirmed; EVENT_NAMES gains cv.read_retracted   (Task 3)
+tests/cli/test_backup.py               the backup row's subset claim, less the new code          (Task 2)
+src/railctl/station/types.py           CvResult.confirmed                                        (Task 3)
 src/railctl/station/programming.py     CONFIRM_SPACER_CVS, read_confirmation, _last_answered_cv,
                                        _reread_in_open_session, _read_many_confirmed (Task 3);
                                        cv_read(confirm=), the write read-back escalation (Task 4)
 src/railctl/station/facade.py          Station.set_read_confirmation                             (Task 3)
-src/railctl/cli/commands/cv.py         --confirm-reads, rows carry `confirmed`                   (Task 5)
+src/railctl/cli/commands/cv.py         --confirm-reads, rows carry `confirmed`; an unconfirmed
+                                       row carries `reads` and `unconfirmed_reason`              (Task 5)
 tests/station/test_cv_read_confirmation.py                                          new           (Task 3)
 tests/hardware/test_service_read_confirmation.py                                    new           (Task 7)
 docs/probe-results.md                  the 2026-12-03 observation (Task 1); the run (Task 8)
@@ -109,11 +119,11 @@ Append exactly:
 
 ```markdown
 
-## A PIKO decoder with a stay-alive acknowledges intermittently in service mode — operator-reported 2026-12-03, bytes NOT captured
+## A PIKO XP5 with a stay-alive: service reads failed, then answered, on retry — operator-reported 2026-12-03, bytes NOT captured
 
 A PIKO SmartDecoder XP5 with a stay-alive capacitor on the programming track. Reported by the
-operator from a session whose request and reply bytes were not kept, so this records what was
-seen, not what the wire carried:
+operator from a session whose request and reply bytes were not kept, and whose tool and read
+spacing were not recorded, so this records what was seen, not what the wire carried:
 
 | CV | first attempt | next attempt |
 | --- | --- | --- |
@@ -124,8 +134,20 @@ seen, not what the wire carried:
 
 ### What this does NOT establish
 
-That 0 was wrong. A CV a decoder does not implement may read 0 (see "What is still open" above),
-and nothing here says whether this decoder implements CV251. What it does establish is that the
+That the decoder acknowledges intermittently. A session opened within ~1.5-1.75 s of the
+previous close fails wholesale with `61 13` and the same CV then reads later ("The session gap
+crosses invocations" above) - the same `61 13`-then-a-value pattern, caused by the station's
+timing, not the decoder. Without the tool and the spacing of these reads, that explanation
+cannot be excluded.
+
+That 0 was wrong - but it is more suspect than an ordinary zero. JMRI documents PIKO CV251 as
+the energy-buffer (stay-alive) setting: read-only, default 132, bit 7 = on, bits 0-3 = buffer
+time (`~/src/JMRI/xml/decoders/piko/cv251-256_v5.1.xml:35`). JMRI includes that file only
+from the XP5.1-G definition (`Piko_SmartDecoder_XP5.1-G_Sound_v1.17.xml`); the other XP5.1
+definitions do not define CV251. So on an XP5.1-G a 0 there is a documented anomaly tied to
+the stay-alive itself, and on other variants it is the ordinary silence-versus-zero ambiguity
+(see "What is still open" above). Which variant was on the bench was not recorded; the
+hardware test records CV7 and CV8 for that reason. What it does establish is that the
 same CV, read twice in a row, came back once as a value and once as no acknowledgement - and
 that railctl would have reported the first as `ok` with nothing to say it was the only read.
 `docs/superpowers/plans/2026-12-03-service-read-confirmation.md` is the plan this opened, and its
@@ -136,7 +158,7 @@ hardware test is the measurement this section is waiting for.
 
 ```
 git add docs/probe-results.md
-git commit -m "docs(probe): record intermittent service-mode acknowledgement on a PIKO XP5" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
+git commit -m "docs(probe): record service reads failing then answering on a PIKO XP5" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
 
 ---
@@ -145,9 +167,10 @@ git commit -m "docs(probe): record intermittent service-mode acknowledgement on 
 
 **Files:**
 - Modify: `src/railctl/errors.py` (class and constants immediately after `CvVerifyError`)
-- Modify: `src/railctl/cli/_meta.py` (`CV_PROGRAMMING_ERRORS`)
+- Modify: `src/railctl/cli/_meta.py` (`CV_PROGRAMMING_ERRORS`; `_READ_CONFIRMATION_ONLY` and the `BACKUP_ERRORS`, `RESTORE_ERRORS`, `DIFF_ERRORS` filters)
 - Modify: `tests/cli/test_errors.py` (`PUBLISHED_ERROR_CODES`)
-- Modify: `tests/cli/test_schema.py` (`test_error_codes_list_exactly_the_exception_tree_plus_the_two_reserved_codes`)
+- Modify: `tests/cli/test_schema.py` (`test_error_codes_list_exactly_the_exception_tree_plus_the_two_reserved_codes`, and one new test)
+- Modify: `tests/cli/test_backup.py` (`test_the_backup_row_publishes_its_safety_facts`)
 
 - [ ] **Step 1: Freeze the new code in the two contract tables**
 
@@ -169,13 +192,47 @@ In `tests/cli/test_schema.py`, replace the count assertion at the end of `test_e
     assert len(published) == 43
 ```
 
+and directly after that test function, add:
+
+```python
+
+
+def test_cv_read_unconfirmed_is_published_only_where_it_can_be_raised():
+    """`cv read --confirm-reads` and `cv write`'s own read-back can raise it.
+    backup and diff never switch confirmation on, and restore writes with
+    `verify=False` and checks each stage with single reads of its own - so a
+    caller of those three would be branching on a code that never arrives."""
+    reach = {
+        path: "cv_read_unconfirmed" in command_meta(path).error_codes
+        for path in ("cv read", "cv write", "backup", "diff", "restore")
+    }
+    assert reach == {
+        "cv read": True,
+        "cv write": True,
+        "backup": False,
+        "diff": False,
+        "restore": False,
+    }
+```
+
+In `tests/cli/test_backup.py`, `test_the_backup_row_publishes_its_safety_facts`, the subset claim excludes the new code:
+
+```python
+    # the exit-code sets are equal and the error-code sets are not. Less
+    # `cv_read_unconfirmed`: a backup never switches read confirmation on.
+    assert meta.exit_codes == command_meta("cv read").exit_codes
+    assert set(command_meta("cv read").error_codes) - {"cv_read_unconfirmed"} < set(
+        meta.error_codes
+    )
+```
+
 - [ ] **Step 2: Run them and see them fail**
 
 ```
 uv run pytest tests/cli/test_schema.py tests/cli/test_errors.py
 ```
 
-Expected: FAIL in `test_error_codes_list_exactly_the_exception_tree_plus_the_two_reserved_codes` - `cv_read_unconfirmed` is in the frozen table and in no class.
+Expected (measured): **`3 failed, 269 passed`** - `test_error_codes_list_exactly_the_exception_tree_plus_the_two_reserved_codes` and `test_every_published_error_code_is_exactly_what_it_was` because `cv_read_unconfirmed` is in the frozen tables and in no class, and `test_cv_read_unconfirmed_is_published_only_where_it_can_be_raised` because no command publishes it yet. The `test_backup.py` edit passes either way.
 
 - [ ] **Step 3: Add the class**
 
@@ -185,14 +242,15 @@ In `src/railctl/errors.py`, immediately after `class CvVerifyError` (its `code` 
 class CvReadUnconfirmedError(ProgrammingError):
     """A service-mode value was read but not confirmed, so no value is reported.
 
-    Raised only when read confirmation is switched on. The first read
-    answered; the confirming read either disagreed with it, failed, or could
-    not be made safely. That is UNKNOWN, never a value and never a refusal: a
-    decoder whose acknowledgement pulses are intermittent can make a station
-    produce a byte the decoder does not hold, and one byte from that
-    instrument is not a fact. `details["reads"]` carries every value that was
-    measured, `None` for a read that produced none, and `details["reason"]`
-    says which of the `REASON_*` cases below it was.
+    Raised only when read confirmation is switched on, or by a write whose
+    read-back the instrument could not settle. The first read answered; what
+    followed either disagreed with it, failed, or could not be made safely.
+    That is UNKNOWN, never a value and never a refusal: a decoder whose
+    acknowledgement pulses are intermittent can make a station produce a byte
+    the decoder does not hold, and one byte from that instrument is not a
+    fact. `details["reads"]` carries every value that was measured, `None` for
+    a read that produced none, and `details["reason"]` says which of the
+    `REASON_*` cases below it was.
     """
 
     code: ClassVar[str] = "cv_read_unconfirmed"
@@ -211,6 +269,11 @@ REASON_SPACER_UNANSWERED: Final[str] = "spacer_unanswered"
 #: A batch-ending error (a short, a busy station, a dead link) stopped the
 #: session before this CV's confirming read was sent.
 REASON_BATCH_ENDED: Final[str] = "batch_ended"
+#: A write's read-back disagreed with the written value, and the confirmed
+#: re-read that followed did not agree with that read-back. The instrument
+#: disagreed with itself on this CV; whether the decoder kept the value is
+#: not established, in either direction.
+REASON_READ_BACK_DISAGREED: Final[str] = "read_back_disagreed"
 ```
 
 In `src/railctl/cli/_meta.py`, `CV_PROGRAMMING_ERRORS`, after `errors.CvVerifyError,`:
@@ -221,7 +284,51 @@ In `src/railctl/cli/_meta.py`, `CV_PROGRAMMING_ERRORS`, after `errors.CvVerifyEr
     errors.CvOutOfRangeError,
 ```
 
-That one line publishes the code for `cv read`, `cv write`, and every family derived from `CV_READ_ERRORS` (`backup`, `diff`, `restore`): all of them can reach it once Task 4 lands, because they all read through `CvProgrammer`.
+That line alone would publish the code for every family derived from `CV_READ_ERRORS` - `backup`, `diff` and `restore` included - and none of those three can raise it: `backup` and `diff` never switch confirmation on and never write, and `restore` writes with `verify=False` (`restore.py:768-775`), so the write read-back escalation of Task 4 never runs there. So, directly after the `_SERVICE_ONLY_EXCLUSIONS` assignment:
+
+```python
+
+#: Reachable only where read confirmation is switched on (`cv read
+#: --confirm-reads`) or where a write's own read-back runs (`cv write`, which
+#: verifies by default). `backup` and `diff` never switch confirmation on and
+#: never write; `restore` writes with `verify=False` and verifies each stage
+#: with single reads of its own. Publishing the code there would be a branch a
+#: caller can never take - wire the command first, then drop it from this set.
+_READ_CONFIRMATION_ONLY: Final[frozenset[type[errors.RailctlError]]] = frozenset(
+    {errors.CvReadUnconfirmedError}
+)
+```
+
+and the three families filter it out. `BACKUP_ERRORS`:
+
+```python
+BACKUP_ERRORS: Final[ErrorFamily] = (
+    *(klass for klass in CV_READ_ERRORS if klass not in _READ_CONFIRMATION_ONLY),
+```
+
+`RESTORE_ERRORS`, its first entry:
+
+```python
+    *(
+        klass
+        for klass in CV_WRITE_ERRORS
+        if klass not in _SERVICE_ONLY_EXCLUSIONS | _READ_CONFIRMATION_ONLY
+    ),
+```
+
+`DIFF_ERRORS`, its exclusion set:
+
+```python
+        if klass
+        not in {
+            errors.CvVerifyError,
+            *_SERVICE_ONLY_EXCLUSIONS,
+            *_READ_CONFIRMATION_ONLY,
+            *CONFIRM_ERRORS,
+        }
+```
+
+(That is the shape `ruff format` gives it; run `uv run ruff format src/railctl/cli/_meta.py` if yours differs.)
 
 - [ ] **Step 4: Run, lint, see the whole suite green**
 
@@ -231,27 +338,30 @@ uv run ruff check . && uv run ruff format --check .
 uv run pytest
 ```
 
-Expected: the two files pass; the suite reports **`3253 passed, 2 skipped, 30 deselected`** (no new test functions - two existing tables changed).
+Expected (measured): the two files pass, `272 passed`; the suite reports **`3254 passed, 2 skipped, 30 deselected`** (one new test function; two existing tables and one assertion changed).
 
 - [ ] **Step 5: Commit**
 
 ```
-git add src/railctl/errors.py src/railctl/cli/_meta.py tests/cli/test_errors.py tests/cli/test_schema.py
+git add src/railctl/errors.py src/railctl/cli/_meta.py tests/cli/test_errors.py tests/cli/test_schema.py tests/cli/test_backup.py
 git commit -m "feat(errors): add cv_read_unconfirmed for a service read two reads disagree on" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
+
+- [ ] **Step 6: Prove it alive (after the commit)**
+
+In `BACKUP_ERRORS`, `*(klass for klass in CV_READ_ERRORS if klass not in _READ_CONFIRMATION_ONLY),` -> `*CV_READ_ERRORS,`; run only `tests/cli/test_schema.py`: **`1 failed, 212 passed`** (measured). Restore with `git checkout -- src/railctl/cli/_meta.py`, then `PYTHONDONTWRITEBYTECODE=1 uv run pytest` once.
 
 ---
 
 ### Task 3: Confirmed service reads in `CvProgrammer`
 
 **Files:**
-- Modify: `src/railctl/station/types.py` (`CvResult.confirmed`; `EVENT_NAMES`)
-- Modify: `tests/station/test_types.py` (the pinned `EVENT_NAMES` tuple)
+- Modify: `src/railctl/station/types.py` (`CvResult.confirmed`)
 - Modify: `src/railctl/station/programming.py`
 - Modify: `src/railctl/station/facade.py`
 - Create: `tests/station/test_cv_read_confirmation.py`
 
-`cv.read_retracted` is added to `EVENT_NAMES` here rather than in Task 4, which first emits it, because `CvResult` and `EVENT_NAMES` share a file and `tests/cli/test_format_modes.py` renders every name in the tuple (one more parametrized case: that is the `+1` below).
+(An earlier draft added a `cv.read_retracted` event here for Task 4. The review removed it: a write read-back that a confirmed re-read contradicts is now `cv_read_unconfirmed`, not a verified write with a warning, so nothing emits it. `EVENT_NAMES` and `tests/station/test_types.py` are untouched.)
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -536,23 +646,15 @@ def test_the_station_switch_reaches_the_programmer(bench):
     assert bench.station.programmer.read_confirmation is False
 ```
 
-In `tests/station/test_types.py`, rename `test_event_names_are_exactly_the_fifteen_defined_events` to `test_event_names_are_exactly_the_sixteen_defined_events` (and "fifteen" to "sixteen" in its docstring if it says so), and add the name after `"cv.unexercised_band",`:
-
-```python
-        "cv.unexercised_band",
-        "cv.read_retracted",
-        "page.unverified",
-```
-
 - [ ] **Step 2: Run and see it fail**
 
 ```
-uv run pytest tests/station/test_cv_read_confirmation.py tests/station/test_types.py
+uv run pytest tests/station/test_cv_read_confirmation.py
 ```
 
-Expected: FAIL - `ImportError: cannot import name 'CONFIRM_SPACER_CVS' from 'railctl.station.programming'` while collecting `test_cv_read_confirmation.py`, and the `EVENT_NAMES` comparison in `test_types.py`.
+Expected: a collection error, not a test failure - `ERROR collecting tests/station/test_cv_read_confirmation.py`, `ImportError: cannot import name 'CONFIRM_SPACER_CVS' from 'railctl.station.programming'`, then `Interrupted: 1 error during collection`. No test in the file runs.
 
-- [ ] **Step 3: `CvResult.confirmed` and the event name**
+- [ ] **Step 3: `CvResult.confirmed`**
 
 In `src/railctl/station/types.py`, `CvResult`, after the `page_restore` field:
 
@@ -564,14 +666,6 @@ In `src/railctl/station/types.py`, `CvResult`, after the `page_restore` field:
     #: reads that disagree raise `CvReadUnconfirmedError` instead of returning,
     #: so `False` would hand back a value nobody could trust.
     confirmed: bool | None = None
-```
-
-In `EVENT_NAMES`, after `"cv.unexercised_band",  # emitted by the CV-programming layer`:
-
-```python
-    # a write's single read-back disagreed and a confirmed re-read did not:
-    # the first read is withdrawn, and this says it happened
-    "cv.read_retracted",
 ```
 
 - [ ] **Step 4: The programmer**
@@ -829,7 +923,7 @@ and directly after `_read_in_open_session`, add the two methods:
 
 - [ ] **Step 5: The facade**
 
-In `src/railctl/station/facade.py`, directly under `# -- CV programming ---...`, before `def cv_read(`:
+In `src/railctl/station/facade.py`, directly under `# -- CV programming ---...`, before `def cv_read(` - on `main` the comment is followed by `def cv_read(` with no blank line, so the snippet ends with ONE blank line that separates it from `def cv_read(` (without it, Step 6's `ruff format --check .` reports `facade.py` as "would be reformatted"):
 
 ```python
     def set_read_confirmation(self, enabled: bool) -> None:
@@ -839,17 +933,18 @@ In `src/railctl/station/facade.py`, directly under `# -- CV programming ---...`,
         it reads each CV once, as before."""
         with self._lock:
             self.programmer.read_confirmation = enabled
+
 ```
 
 - [ ] **Step 6: Run, lint, suite**
 
 ```
-uv run pytest tests/station/test_cv_read_confirmation.py tests/station/test_types.py
+uv run pytest tests/station/test_cv_read_confirmation.py
 uv run ruff check . && uv run ruff format --check .
 uv run pytest
 ```
 
-Expected: `test_cv_read_confirmation.py` reports **`31 passed`** (15 fixture-taking functions run twice, one plain); the suite **`3285 passed, 2 skipped, 30 deselected`** (3253 + 31 + 1 new `test_format_modes.py` case for `cv.read_retracted`).
+Expected: `test_cv_read_confirmation.py` reports **`31 passed`** (15 fixture-taking functions run twice, one plain; measured); the suite **`3285 passed, 2 skipped, 30 deselected`** **(computed)**: 3254 after Task 2 + 31. (The pre-review figure was also 3285, as 3253 + 31 + one `test_format_modes.py` case for the event this revision drops.)
 
 - [ ] **Step 7: Commit**
 
@@ -869,7 +964,7 @@ Each mutation below: make it, run ONLY `tests/station/test_cv_read_confirmation.
 | `self._last_answered_cv = cv` (end of `_read_in_open_session`) -> `pass` | `16 failed, 15 passed` |
 | `self._last_answered_cv = None` (in `exit_service_mode`'s `finally`) -> `pass` | **`31 passed` - an equivalent mutant, record it as such.** Every confirming read is preceded by its own CV's first read in the same session, which sets the field, so the value left over from a closed session is always overwritten before it is read. The line stays as hygiene for a future caller of `_reread_in_open_session`; it is not evidence of anything today. |
 
-Then once: `PYTHONDONTWRITEBYTECODE=1 uv run pytest` -> `3285 passed, 2 skipped, 30 deselected`.
+Then once: `PYTHONDONTWRITEBYTECODE=1 uv run pytest` -> `3285 passed, 2 skipped, 30 deselected` **(computed)**.
 
 ---
 
@@ -882,7 +977,7 @@ Then once: `PYTHONDONTWRITEBYTECODE=1 uv run pytest` -> `3285 passed, 2 skipped,
 
 - [ ] **Step 1: Write the failing tests**
 
-In `tests/station/test_cv_write.py`, add `from dataclasses import replace` after `from __future__ import annotations`, and `CvReadUnconfirmedError,` after `CvOutOfRangeError,` in the `railctl.errors` import.
+In `tests/station/test_cv_write.py`, add `from dataclasses import replace` after `from __future__ import annotations`; in the `railctl.errors` import, `REASON_READ_BACK_DISAGREED,` as its first entry (ruff's isort puts constants first) and `CvReadUnconfirmedError,` after `CvOutOfRangeError,`.
 
 Replace the body of `test_service_write_raises_cv_verify_error_when_the_read_back_disagrees_with_the_echo` from `monkeypatch.setattr(programmer, "exit_service_mode", lambda **_: None)` to its end with:
 
@@ -893,7 +988,8 @@ Replace the body of `test_service_write_raises_cv_verify_error_when_the_read_bac
     def fake_cv_read(cv, *, address=None, mode=ProgMode.AUTO, page=None, confirm=None):
         # Since read confirmation: one unconfirmed read is not enough to call a
         # write failed, so the mismatch is asked again, confirmed - and only a
-        # confirmed 99 makes this a CvVerifyError.
+        # confirmed 99, agreeing with the first read-back, makes this a
+        # CvVerifyError: three reads, one value.
         confirms.append(confirm)
         return replace(make_cv_result(cv=cv, value=99, mode=mode), confirmed=confirm)
 
@@ -935,21 +1031,32 @@ def _echo_confirmed_write(bench_factory, monkeypatch, reads):
     return bench, programmer, calls
 
 
-def test_a_read_back_a_confirmed_reread_contradicts_is_retracted_not_a_failed_write(
-    bench_factory, monkeypatch
+@pytest.mark.parametrize("confirmed_value", [145, 120])
+def test_a_read_back_a_confirmed_reread_contradicts_is_unknown_not_a_vote(
+    bench_factory, monkeypatch, confirmed_value
 ):
-    """One read-back of 99 after writing 145, then a CONFIRMED read of 145: the
-    first read was the instrument, not the decoder. The write is verified, and
-    the withdrawn read is not hidden - `cv.read_retracted` names it."""
+    """One read-back of 99 after writing 145, then a CONFIRMED read of another
+    value. The instrument disagreed with itself on this CV, so whether the
+    decoder kept 145 is not established - in either direction. With 145, two
+    of three reads siding with the written value is a vote (plan decision 3),
+    and the written value is no tie-breaker: it is exactly what a stale or
+    echoed result could carry. Never `verified: true`, never `cv_verify`."""
     first = make_cv_result(cv=8, value=99, mode=ProgMode.SERVICE)
-    again = replace(make_cv_result(cv=8, value=145, mode=ProgMode.SERVICE), confirmed=True)
-    bench, programmer, calls = _echo_confirmed_write(bench_factory, monkeypatch, [first, again])
+    again = replace(
+        make_cv_result(cv=8, value=confirmed_value, mode=ProgMode.SERVICE), confirmed=True
+    )
+    _, programmer, calls = _echo_confirmed_write(bench_factory, monkeypatch, [first, again])
 
-    result = programmer.service_write(8, 145, verify=True)
+    with pytest.raises(CvReadUnconfirmedError) as caught:
+        programmer.service_write(8, 145, verify=True)
 
     assert calls == [None, True]
-    assert result.verified is True
-    assert ("cv.read_retracted", {"cv": 8, "retracted": 99, "confirmed": 145}) in bench.events
+    assert caught.value.cv == 8
+    assert caught.value.details == {
+        "reads": [99, confirmed_value, confirmed_value],
+        "reason": REASON_READ_BACK_DISAGREED,
+        "wrote": 145,
+    }
 
 
 def test_a_read_back_whose_confirmation_fails_is_unknown_not_a_failed_write(
@@ -990,9 +1097,11 @@ In `tests/station/test_cv_service_mode.py`, `test_cv_read_uses_service_mode_when
 uv run pytest tests/station/test_cv_write.py
 ```
 
-Expected: FAIL - the rewritten mismatch test with `assert confirms == [None, True]` (`[None]` today: one read and an immediate `CvVerifyError`), the retraction test with `CvVerifyError` raised where a verified result is expected, and the unconfirmed test with `CvVerifyError` instead of `CvReadUnconfirmedError`. The "already confirmed" test passes before the change: it pins that the guard does not ask a third time.
+Expected: FAIL - the rewritten mismatch test with `assert confirms == [None, True]` (`[None]` today: one read and an immediate `CvVerifyError`), both cases of the contradicted-read-back test and the unconfirmed test with `CvVerifyError` instead of `CvReadUnconfirmedError`. The "already confirmed" test passes before the change: it pins that the guard does not ask a third time. **(computed)** four failing cases - the rewritten test, two parametrized cases, the unconfirmed test - so `8 failed` if each runs in both envelopes.
 
 - [ ] **Step 3: Implement**
+
+Add `REASON_READ_BACK_DISAGREED,` to the `railctl.errors` import, between `REASON_BATCH_ENDED,` and `REASON_READS_DISAGREED,` (Task 3 left it out because nothing used it yet, and ruff would have flagged it).
 
 In `cv_read`, add the keyword after `page_selected: bool = False,`:
 
@@ -1033,17 +1142,29 @@ with
                 # would record a mismatch nobody established - so ask again,
                 # confirmed, before deciding. Costs nothing when the read-back
                 # agrees, which is every write measured on this bench so far.
-                retracted = read.value
+                first_read_back = read.value
                 read = self.cv_read(cv, address=None, mode=ProgMode.SERVICE, confirm=True)
-                if read.value == value:
-                    self._station.emit(
-                        "cv.read_retracted",
-                        {"cv": cv, "retracted": retracted, "confirmed": read.value},
+                if read.value != first_read_back:
+                    # The instrument disagreed with itself on this CV. Siding
+                    # with the confirmed pair - least of all because it matches
+                    # what was written - would be a vote, and the written value
+                    # is exactly what a stale or echoed result could carry.
+                    raise CvReadUnconfirmedError(
+                        f"CV{cv} was written {value}; the read-back said "
+                        f"{first_read_back} and a confirmed re-read then said "
+                        f"{read.value} twice, so whether the decoder kept {value} "
+                        f"is not established",
+                        cv=cv,
+                        details={
+                            "reads": [first_read_back, read.value, read.value],
+                            "reason": REASON_READ_BACK_DISAGREED,
+                            "wrote": value,
+                        },
                     )
             if read.value != value:
 ```
 
-The `CvVerifyError` that follows is untouched, `details` included: a caller keyed on `{"wrote", "read_back"}` sees the same shape, now backed by two agreeing reads.
+The `CvVerifyError` that follows is untouched, `details` included: a caller keyed on `{"wrote", "read_back"}` sees the same shape, now backed by three reads of one value. A confirmation that itself fails raises its own `CvReadUnconfirmedError` out of `cv_read` and is not caught here.
 
 - [ ] **Step 4: Run, lint, suite**
 
@@ -1053,7 +1174,7 @@ uv run ruff check . && uv run ruff format --check .
 uv run pytest
 ```
 
-Expected: both files pass; the suite **`3291 passed, 2 skipped, 30 deselected`** (+6: three new functions, each run twice).
+Expected: both files pass; the suite **`3293 passed, 2 skipped, 30 deselected`** **(computed)**: +8 - four new cases (one function parametrized twice, two plain functions), each run in both envelopes.
 
 - [ ] **Step 5: Commit**
 
@@ -1064,7 +1185,12 @@ git commit -m "fix(station): re-read a disagreeing write read-back, confirmed, b
 
 - [ ] **Step 6: Prove it alive (after the commit)**
 
-`if read.value != value and read.confirmed is not True:` -> `if read.value != value:`, run only `tests/station/test_cv_write.py`: **`2 failed, 216 passed`** (the "already confirmed" test, both envelopes). Restore with `git checkout -- src/railctl/station/programming.py`, then `PYTHONDONTWRITEBYTECODE=1 uv run pytest` once.
+| mutation in `programming.py` | run | expected |
+| --- | --- | --- |
+| `if read.value != value and read.confirmed is not True:` -> `if read.value != value:` | `tests/station/test_cv_write.py` | **`2 failed, 218 passed`** **(computed** from the measured `2 failed, 216 passed` plus the two new cases**)** - the "already confirmed" test, both envelopes |
+| `if read.value != first_read_back:` -> `if False:` (the vote comes back) | `tests/station/test_cv_write.py` | **`4 failed, 216 passed`** **(computed)** - both parametrized cases, both envelopes: 145 becomes `verified: true`, 120 becomes `cv_verify` |
+
+Restore each with `git checkout -- src/railctl/station/programming.py`, then `PYTHONDONTWRITEBYTECODE=1 uv run pytest` once.
 
 ---
 
@@ -1079,7 +1205,7 @@ git commit -m "fix(station): re-read a disagreeing write read-back, confirmed, b
 
 In `tests/cli/test_cv.py`:
 
-(a) `CvReadUnconfirmedError,` after `CvOutOfRangeError,` in the `railctl.errors` import.
+(a) In the `railctl.errors` import, `REASON_READS_DISAGREED,` as its first entry and `CvReadUnconfirmedError,` after `CvOutOfRangeError,`.
 
 (b) `FakeCvStation.__init__`, after `self.on_event: object | None = None`:
 
@@ -1173,9 +1299,13 @@ def test_cv_read_confirm_reads_says_so_in_the_human_text(monkeypatch):
 
 def test_cv_read_an_unconfirmed_cv_is_a_failed_row_with_its_own_code(monkeypatch):
     """Two reads that disagreed are neither a value nor silence: the row fails
-    with `cv_read_unconfirmed`, carries no `value`, and the batch is partial."""
+    with `cv_read_unconfirmed`, carries no `value`, and the batch is partial.
+    The bytes and the reason are machine-readable on the row - a script must
+    tell a real disagreement from a silent spacer without parsing prose."""
     unconfirmed = CvReadUnconfirmedError(
-        "CV251 read 0 and then 251", cv=251, details={"reads": [0, 251]}
+        "CV251 read 0 and then 251",
+        cv=251,
+        details={"reads": [0, 251], "reason": REASON_READS_DISAGREED},
     )
     _install(
         monkeypatch,
@@ -1186,6 +1316,8 @@ def test_cv_read_an_unconfirmed_cv_is_a_failed_row_with_its_own_code(monkeypatch
     rows = json.loads(result.stdout)["result"]["cvs"]
     assert rows[1]["status"] == "failed"
     assert rows[1]["error"] == "cv_read_unconfirmed"
+    assert rows[1]["reads"] == [0, 251]
+    assert rows[1]["unconfirmed_reason"] == "reads_disagreed"
     assert "value" not in rows[1]
 
 
@@ -1218,7 +1350,7 @@ def test_the_sweep_gate_counts_two_reads_per_cv_when_confirming(monkeypatch):
 uv run pytest tests/cli/test_cv.py
 ```
 
-Expected: FAIL - the four exact-row assertions (no `confirmed` key yet), and the new tests with Click's `No such option: --confirm-reads`. `test_cv_read_unconfirmed_is_a_published_cv_read_code` already passes (Task 2 published the code).
+Expected (measured by the review on the pre-review code; this revision adds assertions, not tests): **`8 failed, 130 passed`**. The four exact-row assertions fail on the missing `confirmed` key; `test_cv_read_without_confirm_reads_never_touches_the_switch` passes no flag and fails with a `KeyError` on `confirmed`; `test_cv_read_an_unconfirmed_cv_is_a_failed_row_with_its_own_code` fails with a `JSONDecodeError` on the empty stdout of a usage error; the other flag-taking tests fail with Click's `No such option: --confirm-reads`. `test_cv_read_unconfirmed_is_a_published_cv_read_code` already passes (Task 2 published the code).
 
 - [ ] **Step 3: The metadata row**
 
@@ -1272,6 +1404,23 @@ _CONFIRM_READS_OPT = typer_option(CV_READ_CONFIRM_READS_OPT)
             ok_count += 1
             suffix = " (confirmed by a second read)" if outcome.result.confirmed else ""
             result.say(f"{label} = {value}{suffix}")
+```
+
+(b2) Add `CvReadUnconfirmedError,` to the `railctl.errors` import (after `CvOutOfRangeError,`), and in `build_cv_read`'s final `else:` branch - the failed row - carry the bytes and the reason, which `reason=str(exc)` alone would leave as prose:
+
+```python
+        else:
+            row["status"] = STATUS_FAILED
+            row["error"] = error_code(outcome.error)
+            row["reason"] = str(outcome.error)
+            if isinstance(outcome.error, CvReadUnconfirmedError):
+                # Every byte measured (None for a read that produced none) and
+                # which REASON_* it was - so a caller can tell two reads that
+                # disagreed from a spacer that never answered without parsing
+                # `reason`. Only this error: other failed rows keep their shape.
+                row["reads"] = outcome.error.details.get("reads")
+                row["unconfirmed_reason"] = outcome.error.details.get("reason")
+            result.say(f"{label}: failed ({error_code(outcome.error)})")
 ```
 
 (c) `cv_read_command` takes the flag after `page`:
@@ -1330,7 +1479,7 @@ uv run ruff check . && uv run ruff format --check .
 uv run pytest
 ```
 
-Expected: both files pass; the suite **`3297 passed, 2 skipped, 30 deselected`** (+6).
+Expected: both files pass; the suite **`3299 passed, 2 skipped, 30 deselected`** **(computed)**: 3293 + 6.
 
 - [ ] **Step 6: Commit, then prove it alive**
 
@@ -1343,6 +1492,7 @@ git commit -m "feat(cli): add cv read --confirm-reads and publish each row's con
 | --- | --- | --- |
 | `station.set_read_confirmation(True)` -> `pass` | `tests/cli/test_cv.py` | `2 failed, 136 passed` |
 | `reads_per_cv = 2 if confirm_reads else 1` -> `reads_per_cv = 1` | `tests/cli/test_cv.py` | `1 failed, 137 passed` |
+| `if isinstance(outcome.error, CvReadUnconfirmedError):` -> `if False:` | `tests/cli/test_cv.py` | `1 failed, 137 passed` **(computed)** |
 
 Restore each with `git checkout -- src/railctl/cli/commands/cv.py`; then `PYTHONDONTWRITEBYTECODE=1 uv run pytest` once.
 
@@ -1355,7 +1505,9 @@ Restore each with `git checkout -- src/railctl/cli/commands/cv.py`; then `PYTHON
 ```markdown
 - **`cv read --confirm-reads` reads every CV twice in one programming-track session and
   reports it only if both reads agree.** A disagreement is a failed row with the new code
-  `cv_read_unconfirmed` and no value; `details.reads` keeps both bytes. Every `ok` row now
+  `cv_read_unconfirmed` and no value; the row's `reads` keeps both bytes and
+  `unconfirmed_reason` says why (`reads_disagreed`, `second_read_failed`,
+  `spacer_unanswered`, `batch_ended`). Every `ok` row now
   carries `confirmed`: `true` when a second read agreed, `null` when the CV was read once -
   never `false`. A read is never confirmed by reading the same CV twice in a row: when
   nothing else answered in between, CV8 (or CV7, when CV8 is the one confirmed) is read
@@ -1368,10 +1520,14 @@ and under `### Fixed` (create the heading after `### Added` if it does not exist
 
 ```markdown
 - **A service-mode write whose single read-back disagrees is no longer called failed on that
-  one read.** The read-back is repeated, confirmed; a confirmed different value is still
-  `cv_verify`, a confirmed match is `verified: true` with a `cv.read_retracted` warning
-  naming the withdrawn read, and a confirmation that cannot settle it is
-  `cv_read_unconfirmed`. Nothing changes when the first read-back agrees.
+  one read.** The read-back is repeated, confirmed. Only when the confirmed pair agrees with
+  the first read-back - three reads, one value - is the write still `cv_verify`. When the
+  confirmed pair says something else, including the value that was written, the write is
+  `cv_read_unconfirmed` with `reason: read_back_disagreed` and all three bytes in
+  `details.reads`: the instrument disagreed with itself, and two reads out of three are a
+  vote, not a measurement. A confirmation that cannot settle it is `cv_read_unconfirmed`
+  too. Nothing changes when the first read-back agrees. `restore` is unaffected: it writes
+  without the station's read-back and verifies each stage itself.
 ```
 
 - [ ] **Step 2:** `git add CHANGELOG.md && git commit -m "docs(changelog): read confirmation and the write read-back re-read" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"`
@@ -1382,7 +1538,9 @@ and under `### Fixed` (create the heading after `### Added` if it does not exist
 
 **Files:** Create `tests/hardware/test_service_read_confirmation.py`.
 
-Stages 2-4 use nothing this plan adds; they can be run on `main` as it is today by copying this one file in, and they answer the question even if Tasks 2-5 are never merged. Stage 5 needs Task 5.
+Stages 2-4 use nothing this plan adds; they can be run on `main` as it is today by copying this one file in, and they answer the question even if Tasks 2-5 are never merged. Stage 5 needs Task 5 - on `main` every stage-5 call is a usage error (`No such option`), and stage 5 FAILS on that rather than passing with nothing measured.
+
+**No stage may pass on zero measurements.** Every stage counts the reads that produced a VALUE and fails when that count is 0; a whole-command failure (port busy, station not found, a usage error) is a failed stage, never a skipped row. A run that measured nothing must not reach Task 8 looking like a clean run - that is the broken-instrument-recorded-as-absence failure CLAUDE.md forbids, aimed at this test itself.
 
 - [ ] **Step 1: Create the file**
 
@@ -1402,6 +1560,9 @@ WHAT YOU NEED AT THE BENCH
       PROGRAMMING track, wheels clean - every read here runs in service mode
     * RAILCTL_CONFIRM_ADDRESS set to its address (stage 1's doctor sends it function
       commands; no default, so a wrong locomotive is never addressed by accident)
+    * optionally RAILCTL_CONFIRM_ARTICLE, the decoder's PIKO article number, if you know
+      it - with CV7 it says which XP5 variant this is, and the meaning of CV251 depends
+      on that (plan, "Unknown")
     * about twenty to thirty minutes, most of it machine time
 
 WHAT THIS ASKS
@@ -1410,20 +1571,27 @@ decoder's? Stages 2-4 need nothing this plan adds and can run on any railctl fro
 0.4.0 on; stage 5 needs `cv read --confirm-reads` (plan Task 5).
 
     2. CV8 read alone, many times: does it ever come back as a value other than the
-       decoder's manufacturer id? A wrong value reported `ok` is the failure the
-       plan guards against. `61 13` is NOT that failure - it is the station saying
-       it could not read, which is honest - and is counted, not failed.
-    3. CV1, CV7, CV29 and CV251 read together, many times: does any CV ever answer
-       with two different values? (2026-12-03: CV251 read 0 once and 61 13 the next
-       time; CV1, CV7 and CV29 each failed 61 13 once and then answered.)
+       decoder's manufacturer id, 162 (PIKO in the NMRA list)? A wrong value
+       reported `ok` is the failure the plan guards against - and a CV8 that reads
+       the SAME wrong value every time is that failure too, the systematic kind a
+       second read cannot catch. It is never a reason to change the constant.
+       `61 13` is NOT that failure - it is the station saying it could not read,
+       which is honest - and is counted, not failed.
+    3. CV1, CV7, CV29 and CV251 read together, many times, in a rotating order:
+       does any CV ever answer with two different values, and does a failure or a
+       disagreement sit at the start of its session? (2026-12-03: CV251 read 0 once
+       and 61 13 the next time; CV1, CV7 and CV29 each failed 61 13 once and then
+       answered.)
     4. the wall time of each single read against its value - a byte-wise scan from 0
        would take longer for larger values; a bit-wise read would not
     5. the same CVs with --confirm-reads: how often a confirmation disagrees
 
 THIS FILE WRITES NOTHING TO THE DECODER. It never passes --page, and no command in it
 can write a CV. If any stage's output shows a write, stop and record it - that is a
-finding, not a retry. CV125 (PIKO: ACK current strength) is READ once, for the
-record; nothing here changes it.
+finding, not a retry. CV125 is READ once, for the record, as "CV125 (meaning
+unverified)": a forum calls it the ACK current strength, JMRI's XP4.1 definition calls
+it a coupler on-time, and JMRI's XP5.1 definitions do not define it. Nothing here
+changes it.
 
 Your real ~/.config/railctl/capabilities.json is never touched: the run writes into a
 temporary directory.
@@ -1446,18 +1614,23 @@ from railctl.exit_codes import PARTIAL_EXIT_CODE
 pytestmark = pytest.mark.hardware
 
 ADDRESS = os.environ.get("RAILCTL_CONFIRM_ADDRESS", "")
-#: The decoder's manufacturer id. 162 is PIKO in the NMRA manufacturer list; a
-#: run whose CV8 reads consistently something else has the wrong constant, not a
-#: broken station - stage 2 prints every value, so the two are told apart there.
-EXPECTED_CV8 = int(os.environ.get("RAILCTL_CONFIRM_CV8", "162"))
+ARTICLE = os.environ.get("RAILCTL_CONFIRM_ARTICLE", "")
+#: PIKO's NMRA manufacturer id (JMRI xml/decoderIndex.xml: mfg="PIKO" mfgID="162").
+#: Fixed from that source BEFORE the run, and deliberately not configurable: the
+#: canary is only worth anything if its expected value does not come from the
+#: instrument it checks. A CV8 that reads something else - once or every time - is
+#: the finding, never a constant to adjust; a consistent mismatch is exactly the
+#: systematic error a second read cannot catch (plan decision 4).
+EXPECTED_CV8 = 162
 REPEATS = int(os.environ.get("RAILCTL_CONFIRM_REPEATS", "10"))
 #: Read together in stage 3 and stage 5: the four CVs the 2026-12-03 session saw
 #: fail and recover, CV251 the one that read 0 and then 61 13.
 WATCHED_CVS = (1, 7, 29, 251)
-#: PIKO XP5.1: ACK motor-current strength, 1-32, 0 meaning 10 (forum-level source,
-#: not a vendor manual on disk). Read once so the run records the setting it ran
-#: under. NEVER written here.
-ACK_STRENGTH_CV = 125
+#: Meaning UNVERIFIED on the XP5: a forum calls it the ACK motor-current strength
+#: (1-32, 0 meaning 10); JMRI's XP4.1 definition (piko/cv124.129_v4.1.xml) calls it
+#: "On time - coupling", value x 100 ms, default 10; JMRI's XP5.1 definitions do not
+#: define it. Read once so the run records the value; NEVER written here.
+UNVERIFIED_CV = 125
 
 runner = CliRunner()
 
@@ -1501,13 +1674,32 @@ def _require_stage_1(bench_config) -> None:
         pytest.skip("stage 1 has not run in this invocation - run the whole file")
 
 
+#: Error codes that ARE a measurement of the CV: the station tried the decoder and
+#: reported an outcome for it. A whole-command failure with any other code -
+#: port_busy, station not found, a usage error, a short - means the instrument
+#: never got to the decoder, and counting it as an outcome would let a broken
+#: instrument pass for a clean run.
+DECODER_OUTCOMES = frozenset({"decoder_no_ack", "decoder_not_responding", "cv_read_unconfirmed"})
+
+
 def _rows(result) -> list[dict]:
-    """The `cvs` rows of a `cv read` run, or one synthetic row per failure
-    when the whole command failed (every CV failed: no stdout envelope)."""
+    """The `cvs` rows of a `cv read` run. When the whole command failed (no
+    stdout envelope), one synthetic row carrying the error code - but only if
+    that code is a decoder outcome. Anything else FAILS the stage here: this
+    invocation measured nothing, and skipping it would let a stage pass on
+    zero readings."""
     if result.stdout.strip():
         return json.loads(result.stdout)["result"]["cvs"]
-    envelope = json.loads(result.stderr.strip().splitlines()[-1])
-    return [{"cv": None, "status": "failed", "error": envelope["code"]}]
+    lines = result.stderr.strip().splitlines()
+    if not lines:
+        pytest.fail(f"exit {result.exit_code} with no output at all: nothing was measured")
+    code = json.loads(lines[-1])["code"]
+    if code not in DECODER_OUTCOMES:
+        pytest.fail(
+            f"the whole command failed with {code} (exit {result.exit_code}): the "
+            f"instrument never reached the decoder, so this invocation measured nothing"
+        )
+    return [{"cv": None, "status": "failed", "error": code}]
 
 
 def _outcome(row: dict) -> str:
@@ -1515,6 +1707,31 @@ def _outcome(row: dict) -> str:
     if row.get("status") == "ok":
         return str(row["value"])
     return row.get("error") or row.get("status", "?")
+
+
+def _require_values(tokens, what: str) -> int:
+    """Fail the stage when not one read produced a value; return how many did.
+    A stage that saw only `61 13` measured the station's honesty, not whether
+    its values are right, and must not read as a clean run in Task 8."""
+    values = sum(1 for token in tokens if token.isdigit())
+    assert values, f"{what}: no read produced a VALUE, so nothing here was measured"
+    return values
+
+
+def _rotated(cvs: tuple[int, ...], repeat: int) -> tuple[int, ...]:
+    """`cvs` rotated by `repeat`, so each CV takes each position in turn and a
+    CV's outcomes are not confounded with its place in the session."""
+    shift = repeat % len(cvs)
+    return cvs[shift:] + cvs[:shift]
+
+
+def _session_place(position: int) -> str:
+    """Where a read at this index of one invocation sits in its session. A
+    fresh invocation reads its FIRST CV alone, in a session of its own
+    (`_read_specs_in_service_sessions`, the unknown-gap retry), and the rest in
+    one batch session - so index 0 and index 1 are each the first read of a
+    session, and every later index is not."""
+    return "first" if position <= 1 else "later"
 
 
 def test_1_doctor_establishes_the_service_encodings(bench_config, observations):
@@ -1539,7 +1756,8 @@ def test_2_cv8_alone_never_reads_as_a_wrong_value(bench_config, observations):
     _require_stage_1(bench_config)
     _gate(
         f"STAGE 2 of 5 - CV8 read {REPEATS} times, one session each.\n"
-        f"Expected value {EXPECTED_CV8}. About {REPEATS * 10} s."
+        f"Expected value {EXPECTED_CV8}. About {REPEATS * 3} s at the ZIMO's pace; no PIKO "
+        "read has been timed yet (stage 4 does that)."
     )
     seen: list[tuple[str, float]] = []
     for _ in range(REPEATS):
@@ -1548,11 +1766,18 @@ def test_2_cv8_alone_never_reads_as_a_wrong_value(bench_config, observations):
         seen.append((_outcome(_rows(result)[0]), time.monotonic() - start))
     observations["cv8"] = seen
     print(f"\nCV8 outcomes: {Counter(token for token, _ in seen)}")
+    observations["cv8_values"] = _require_values([token for token, _ in seen], "stage 2")
     wrong = [token for token, _ in seen if token.isdigit() and int(token) != EXPECTED_CV8]
+    consistent = bool(wrong) and len(wrong) == observations["cv8_values"] and len(set(wrong)) == 1
+    observations["cv8_wrong_kind"] = (
+        "consistent" if consistent else "intermittent" if wrong else "none"
+    )
     assert not wrong, (
-        f"CV8 answered {wrong} as a VALUE, not {EXPECTED_CV8}: the station reported a "
-        f"byte the decoder does not hold. Record it in docs/probe-results.md - this is "
-        f"the finding the plan exists for."
+        f"CV8 answered {wrong} as a VALUE, not {EXPECTED_CV8} "
+        f"({observations['cv8_wrong_kind']}): the station reported a byte the decoder "
+        f"does not hold. Record it in docs/probe-results.md - this is the finding the "
+        f"plan exists for. Do NOT change EXPECTED_CV8 to match it: a consistent "
+        f"mismatch is the systematic error a second read cannot catch."
     )
 
 
@@ -1560,25 +1785,46 @@ def test_3_no_watched_cv_answers_with_two_different_values(bench_config, observa
     _require_stage_1(bench_config)
     _gate(
         f"STAGE 3 of 5 - CV{', CV'.join(map(str, WATCHED_CVS))} read together, "
-        f"{REPEATS} times,\none session each, then CV{ACK_STRENGTH_CV} once for the record."
+        f"{REPEATS} times in a rotating order,\none invocation each, then "
+        f"CV{UNVERIFIED_CV} once for the record."
     )
     per_cv: dict[int, list[str]] = {cv: [] for cv in WATCHED_CVS}
-    spec = ",".join(map(str, WATCHED_CVS))
-    for _ in range(REPEATS):
-        result = _run("cv", "read", spec, "--mode", "service", "--format", "json")
+    #: (invocation, index in it, first-or-later in its session, CV, outcome)
+    placed: list[tuple[int, int, str, int, str]] = []
+    for repeat in range(REPEATS):
+        order = _rotated(WATCHED_CVS, repeat)
+        result = _run(
+            "cv", "read", ",".join(map(str, order)), "--mode", "service", "--format", "json"
+        )
         rows = _rows(result)
         if rows[0]["cv"] is None:
-            for cv in WATCHED_CVS:
+            for index, cv in enumerate(order):
                 per_cv[cv].append(rows[0]["error"])
+                placed.append((repeat, index, _session_place(index), cv, rows[0]["error"]))
             continue
-        for row in rows:
+        assert [row["cv"] for row in rows] == list(order), (
+            "cv read did not report the CVs in the order given; the positions recorded "
+            "below would be wrong"
+        )
+        for index, row in enumerate(rows):
             per_cv[row["cv"]].append(_outcome(row))
-    ack = _rows(_run("cv", "read", str(ACK_STRENGTH_CV), "--mode", "service", "--format", "json"))
+            placed.append((repeat, index, _session_place(index), row["cv"], _outcome(row)))
+    unverified = _rows(
+        _run("cv", "read", str(UNVERIFIED_CV), "--mode", "service", "--format", "json")
+    )
     observations["watched"] = per_cv
-    observations["cv125"] = _outcome(ack[0])
+    observations["watched_placed"] = placed
+    observations["watched_values"] = _require_values(
+        [token for tokens in per_cv.values() for token in tokens], "stage 3"
+    )
+    observations["cv125_meaning_unverified"] = _outcome(unverified[0])
+    observations["variant"] = {"cv7": per_cv[7], "article": ARTICLE or "not given"}
     for cv, tokens in per_cv.items():
         print(f"CV{cv}: {Counter(tokens)}")
-    print(f"CV{ACK_STRENGTH_CV} (ACK strength, read only): {observations['cv125']}")
+    print("\nnon-value outcomes by place in session:")
+    print(f"  {Counter(place for _, _, place, _, token in placed if not token.isdigit())}")
+    unverified_token = observations["cv125_meaning_unverified"]
+    print(f"CV{UNVERIFIED_CV} (meaning unverified, read only): {unverified_token}")
     split = {
         cv: sorted({token for token in tokens if token.isdigit()})
         for cv, tokens in per_cv.items()
@@ -1608,6 +1854,9 @@ def test_4_read_time_against_value(bench_config, observations):
             result = _run("cv", "read", str(cv), "--mode", "service", "--format", "json")
             timed.append((_outcome(_rows(result)[0]), cv, time.monotonic() - start))
     observations["timing"] = timed
+    # It does not judge the values, but a timing table with no values in it
+    # answers nothing about time against value.
+    _require_values([token for token, _, _ in timed], "stage 4")
     print("\nsingle-read wall times, sorted by value (value, CV, seconds):")
     for token, cv, seconds in sorted(timed, key=lambda t: (not t[0].isdigit(), t[0].zfill(3))):
         print(f"  {token:>24}  CV{cv:<4} {seconds:6.2f}")
@@ -1626,23 +1875,60 @@ def test_5_confirmed_reads_say_how_often_two_reads_disagree(bench_config, observ
         "Each CV is read twice per session (plus a spacer when needed): about twice "
         "stage 3's time."
     )
-    spec = ",".join(map(str, (8, *WATCHED_CVS)))
+    cvs = (8, *WATCHED_CVS)
     tokens: dict[int, list[str]] = {}
-    for _ in range(REPEATS):
+    #: every cv_read_unconfirmed row: the invocation, the CV, its index in the
+    #: invocation, first-or-later in its session, the REASON_* code, every byte
+    #: measured, and every other outcome of the same invocation (did it also meet
+    #: `61 13`? - Task 8 asks, to choose between default and on-evidence confirmation)
+    unconfirmed: list[dict] = []
+    for repeat in range(REPEATS):
+        order = _rotated(cvs, repeat)
+        spec = ",".join(map(str, order))
         result = _run(
             "cv", "read", spec, "--confirm-reads", "--mode", "service", "--format", "json"
         )
-        for row in _rows(result):
-            if row["cv"] is None:
-                continue
+        rows = _rows(result)
+        if rows[0]["cv"] is None:
+            # Every CV failed with a decoder outcome: record it on each, never skip it.
+            for cv in order:
+                tokens.setdefault(cv, []).append(rows[0]["error"])
+            continue
+        assert [row["cv"] for row in rows] == list(order), (
+            "cv read did not report the CVs in the order given; the positions recorded "
+            "below would be wrong"
+        )
+        for index, row in enumerate(rows):
             tokens.setdefault(row["cv"], []).append(_outcome(row))
             if row.get("status") == "ok":
                 assert row["confirmed"] is True, row
             if row.get("error") == "cv_read_unconfirmed":
-                print(f"UNCONFIRMED CV{row['cv']}: {row['reason']}")
+                entry = {
+                    "invocation": repeat,
+                    "cv": row["cv"],
+                    "index": index,
+                    "place": _session_place(index),
+                    "reason": row["unconfirmed_reason"],
+                    "reads": row["reads"],
+                    "same_invocation": [_outcome(other) for other in rows],
+                }
+                unconfirmed.append(entry)
+                print(f"UNCONFIRMED {entry}")
     observations["confirmed"] = tokens
+    observations["unconfirmed"] = unconfirmed
+    observations["confirmed_values"] = _require_values(
+        [token for seen in tokens.values() for token in seen], "stage 5"
+    )
     for cv, seen in sorted(tokens.items()):
         print(f"CV{cv}: {Counter(seen)}")
+    # N for Task 8: reads that returned a value. A confirmed `ok` row is two
+    # such reads; stage 4 is excluded because it re-reads the same CVs to time
+    # them, not to count wrong values.
+    observations["N_value_reads"] = (
+        observations.get("cv8_values", 0)
+        + observations.get("watched_values", 0)
+        + 2 * observations["confirmed_values"]
+    )
     print(f"\nTHE RECORD\n{json.dumps(observations, indent=2, default=str)}")
     wrong = [token for token in tokens.get(8, []) if token.isdigit() and int(token) != EXPECTED_CV8]
     assert not wrong, f"a CONFIRMED CV8 read {wrong}: two reads agreed on a wrong value"
@@ -1656,7 +1942,7 @@ uv run pytest -m hardware --collect-only tests/hardware/test_service_read_confir
 uv run pytest
 ```
 
-Expected: `5 tests collected`; the default suite **`3297 passed, 2 skipped, 35 deselected`** (30 + these 5).
+Expected: ruff clean and `5 tests collected` (both measured on the file as written here, in a scratch tree); the default suite **`3299 passed, 2 skipped, 35 deselected`** **(computed)**: 30 + these 5 deselected.
 
 - [ ] **Step 3: Commit**
 
@@ -1669,7 +1955,7 @@ git commit -m "test(hardware): measure whether the YD7010 ever reports a wrong s
 
 Before touching the bench, say this to the owner and wait for an explicit yes:
 
-> Hardware test, read-only. The PIKO XP5 locomotive alone on the programming track. Stage 1 runs `railctl doctor --address <addr>` without `--power-on`: it reads identity CVs and sends the locomotive function commands (lights may switch), no speed and no CV write. Stages 2-5 run only `railctl cv read` - CV8, CV1, CV7, CV29, CV251, and CV125 once - ten times each, some with `--confirm-reads`. Nothing writes a CV; `--page` is never passed. The relay clicks on every session. About twenty to thirty minutes. OK to start?
+> Hardware test, read-only. The PIKO XP5 locomotive alone on the programming track. Stage 1 runs `railctl doctor --address <addr>` without `--power-on`: it reads identity CVs and sends the locomotive function commands (lights may switch), no speed and no CV write. Stages 2-5 run only `railctl cv read` - CV8, CV1, CV7, CV29, CV251, and CV125 once (its meaning on the XP5 is unverified, so it is read and recorded, nothing more) - ten times each, some with `--confirm-reads`. If you know the decoder's PIKO article number, I will pass it as `RAILCTL_CONFIRM_ARTICLE`. Nothing writes a CV; `--page` is never passed. The relay clicks on every session. About twenty to thirty minutes. OK to start?
 
 Then:
 
@@ -1685,16 +1971,21 @@ Keep the whole terminal output: stage 5 prints `THE RECORD`, the JSON Task 8 wri
 
 **Files:** Modify `docs/probe-results.md`; open a follow-up issue or plan as the table says.
 
-- [ ] **Step 1: Write the measurement into `docs/probe-results.md`,** under the section Task 1 added, as a new `###` subsection dated the day of the run: the stage 2 counts for CV8 (value vs `61 13`), stage 3's per-CV counts, CV125's value, stage 4's timing table and which shape it has, stage 5's `cv_read_unconfirmed` count with each `reason` text. Quote numbers; do not summarise them into adjectives. If any stage failed its assertion, the failure message goes in verbatim.
+- [ ] **Step 1: Write the measurement into `docs/probe-results.md`,** under the section Task 1 added, as a new `###` subsection dated the day of the run: the stage 2 counts for CV8 (value vs `61 13`) and `cv8_wrong_kind`, stage 3's per-CV counts and its non-value outcomes by place in session, the variant (CV7, and the article number if given), `CV125 (meaning unverified)` = its value - never under a name that asserts a meaning -, stage 4's timing table and which shape it has, stage 5's `cv_read_unconfirmed` entries with each `unconfirmed_reason`, `reads`, place and `same_invocation`, and `N_value_reads`. Quote numbers; do not summarise them into adjectives. If any stage failed its assertion, the failure message goes in verbatim.
 
-- [ ] **Step 2: Decide, by the table** - the rule is fixed here, before the numbers exist, so the numbers cannot choose it:
+**N** below is `N_value_reads` from THE RECORD: the number of reads that returned a VALUE in stages 2, 3 and 5 (a confirmed `ok` row counts as two). Failed invocations, `61 13`s and stage 4's timing reads are not in it.
+
+- [ ] **Step 2: Decide, by the table** - the rule is fixed here, before the numbers exist, so the numbers cannot choose it. Rows are checked top to bottom; the first that matches decides, except the last two, which are recorded whatever else matched:
 
 | what the run showed | decision |
 | --- | --- |
-| Stage 2, 3 or 5 shows a wrong VALUE reported `ok` (or two different values for one CV) | The station does report wrong bytes. Follow-up plan: `--confirm-reads` becomes the DEFAULT for `cv read`, `backup`, `diff` and restore's identity reads, with `--no-confirm-reads` to opt out (`negatable=True` on the row); `railctl/backup/v1` gains a `read_confirmation` field the reader tolerates when absent; doctor D9 reads confirmed. Add a production canary: CV8 read first in every confirmed session and compared with the decoder's recorded `manufacturer_id`. |
-| No wrong value, but stage 5 shows `cv_read_unconfirmed` with `reads_disagreed` | Same as above - a disagreement IS a wrong value from one of the two reads; stage 2/3 just did not land on it. |
-| No wrong value and no disagreement in all stages | Keep opt-in. Record the bound honestly: zero wrong values in N reads puts the per-read rate below about 3/N at 95 % confidence (rule of three) for this decoder on this bench - not zero, and not for other decoders. |
+| Any stage failed for want of values, or **N < 100** | **No decision.** The run measured too little to bound anything (3/N above 3 %); record what it did show, find out why reads did not return values, and re-run. Nothing about the defaults is written down as decided. |
+| Stage 2 shows CV8 reading a wrong value **consistently** (`cv8_wrong_kind: consistent` - every value the same wrong byte) | The systematic class decision 4 describes: a second read cannot catch it, so **confirmation is recorded as ineffective against it** and is not made the default on this evidence. Follow-up: the production canary (CV8 compared with a stored, externally sourced `manufacturer_id`, two complementary canaries for every bit in both states). Never resolve it by changing `EXPECTED_CV8`. |
+| An **intermittent** wrong value: stage 2 `cv8_wrong_kind: intermittent`, or stage 3 shows two different values for one CV, or stage 5 shows `cv_read_unconfirmed` with `reads_disagreed` (a disagreement IS a wrong value from one of the two reads) | The station does report wrong bytes, and a second read catches them. Follow-up plan, choosing between decision 5's two remaining options: **confirm on evidence** if every wrong value and every `reads_disagreed` in the record came from an invocation that also met `61 13` (stage 2's invocation, stage 3's `watched_placed`, stage 5's `same_invocation`); **confirmation by DEFAULT** otherwise - for `cv read`, `backup`, `diff`, and restore's live probe and stage verification (single reads today, decision 6), with `--no-confirm-reads` to opt out (`negatable=True` on the row); `railctl/backup/v1` gains a `read_confirmation` field the reader tolerates when absent; doctor D9 reads confirmed. Either way, add the production canary. |
+| No wrong value and no disagreement, and **N >= 2310** | Keep opt-in, decided. Record the bound: zero wrong values in N reads puts the per-read rate below about 3/N at 95 % confidence (rule of three), so a 77-CV backup expects at most 77 x 3/N <= 0.1 wrong bytes - for this decoder on this bench, not zero, and not for other decoders. |
+| No wrong value and no disagreement, but **100 <= N < 2310** | **Not decided.** With the default REPEATS=10, N is about 150, and 3/N is about 2 %: a 77-CV backup could still expect one or two wrong `ok` bytes, and a 1024-CV sweep about twenty, so a clean run does not rule out the risk this plan exists for. Record the bound and the expected wrong bytes per 77-CV backup (77 x 3/N) and per 1024-CV sweep, write "keep opt-in" as the status quo pending a decision - NOT as a decision - and open a follow-up: either a longer run sized for N >= 2310 (`RAILCTL_CONFIRM_REPEATS`, announced, with its duration from stage 4's timing), or confirm-on-evidence, which costs nothing on a clean bench. |
 | Stage 4 shows read time growing with the value | The station scans bytes: a spurious acknowledgement early in a scan returns a value LOWER than the true one, which makes 0 the most suspect value of all. Note it beside the "What is still open" paragraph on zeroes. |
+| Stage 3 and 5's place-in-session record | I3 is a hypothesis (plan, "Inferred"). If failures and disagreements sit at `first` well beyond their share of reads (index 0 and 1 are `first` - two of four in stage 3, two of five in stage 5), record I3 as supported; if not, record it as not supported by this run. Either way, record the counts, not the verdict alone. |
 
 - [ ] **Step 3: Correct the unmeasured sentence** in `service_read`'s docstring (`programming.py`, "the command station retries the decoder handshake internally"): replace it with what stage 4 and 2 showed, or, if they showed nothing about retries, with "whether the command station retries internally is not established (docs/probe-results.md, <section>)".
 
@@ -1711,6 +2002,8 @@ git commit -m "docs(probe): record the service-read confirmation run on the PIKO
 
 - **`backup --confirm-reads`, `diff --confirm-reads`.** Three lines each once the switch exists (`station.set_read_confirmation(True)` after `open_station`), but a backup file must then say which kind of read made it, and that format decision belongs to Task 8's outcome.
 - **A production canary.** Needs a stored expectation per decoder and two complementary canaries to cover every bit in both states (decision 4); designed in Task 8's first row, not before.
-- **Majority voting / a third read.** Rejected in decision 3.
+- **`restore`'s single-read decisions.** restore decides skip-or-write from one live-probe read per CV (`restore.py:702`) and verifies each stage with one read per CV (`_verify`); a wrong byte can mark a CV unchanged that was not, or abort a good stage with `cv_verify`. Neither is touched here, and `restore` therefore does not publish `cv_read_unconfirmed` (Task 2). Wiring both is part of Task 8's follow-up if the run shows wrong bytes.
+- **Confirm on evidence** (decision 5's third option). Needs a way to retract or hold a row `cv read` has already streamed; designed only if Task 8 chooses it.
+- **Majority voting / a third read.** Rejected in decision 3, for reads and for a write's read-back alike (decision 6).
 - **POM read confirmation.** POM read returns nothing on this bench (R1); there is no first value to confirm.
-- **Changing anything the decoder holds** - including PIKO CV125, which would make acknowledgements stronger. That is a CV write, and this plan writes none. If Task 8 shows acknowledgement trouble, raising CV125 is a separate, announced, read-back-verified change the owner asks for.
+- **Changing anything the decoder holds** - including PIKO CV125. That is a CV write, and this plan writes none. CV125's meaning on the XP5 is unverified: a forum calls it the ACK current strength, JMRI's XP4.1 definition calls it a coupler on-time (`piko/cv124.129_v4.1.xml:57`), and JMRI's XP5.1 definitions do not define it. Before any write to it is even proposed, a PIKO XP5 manual has to establish what it is, and be recorded in `docs/vendor-references.md`; only then can a separate, announced, read-back-verified change the owner asks for be considered.
