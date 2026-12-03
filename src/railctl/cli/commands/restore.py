@@ -99,7 +99,7 @@ from railctl.backup import (
     plan_restore,
     read_backup,
 )
-from railctl.backup.plan import STAGES
+from railctl.backup.plan import STAGES, reason_zimo_only_not_zimo
 from railctl.catalog import (
     ZIMO_MANUFACTURER_ID,
     catalog_for,
@@ -662,6 +662,9 @@ class _RestoreRun:
             merge_cv29=self.plan.invocation.merge_cv29,
             include_sweep=self.plan.invocation.include_sweep,
             zimo_only=self._zimo_only,
+            # The gate read CV8 and it matched the file, so a withheld row
+            # here is always the measured case - never unknown.
+            zimo_only_reason=reason_zimo_only_not_zimo(self.identity.manufacturer_id),
         )
         if self._on_start is not None:
             self._on_start(self)

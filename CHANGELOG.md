@@ -50,6 +50,25 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Changed
 
+- **JSON shapes around the decoder's maker (catalog by manufacturer).**
+  - `restore`: `identity.decoder_type` is `null` for a decoder that is not a ZIMO (it was
+    always an integer), and `identity.zimo` (`true` / `false`) is new.
+    `restore.identity_degraded` is now also emitted for a non-ZIMO decoder, and its new
+    `details.reason` says which: `"no_serial_in_file"` (the only case before) or
+    `"not_zimo"`. A caller that read the warning as "the file lacks a serial" should read
+    `reason`.
+  - `cv read`: the result has new keys `manufacturer_id` and `zimo` (`true` / `false` /
+    `null`), and a new warning `cv.zimo_names_withheld` (`details.cvs`,
+    `manufacturer_id`, `zimo`). `cv write` carries the same warning when a ZIMO-specific
+    CV was written unnamed, and its `cv_out_of_range` for a ZIMO-specific CV adds
+    `details.manufacturer_id` and `details.zimo`.
+  - `backup`: a new warning (and ndjson `event`) `backup.zimo_catalog_withheld`, with
+    `details.manufacturer_id`, `zimo` and `cvs`. A non-ZIMO file's `decoder` block leaves
+    out `decoder_type` and `serial_bytes`.
+  - `restore` / `diff`: a ZIMO-only row withheld for a non-ZIMO decoder is a `skip` with
+    an empty `name`, and `--include-sweep` now also covers those rows; its help text says
+    so.
+
 - **An indexed CV written without `--page` is refused before the station opens**, still as
   `index_page_required`, now with a hint that names `--page` and a runnable example, and
   points at `railctl cv read 31 32` to find the live pair first.
@@ -83,6 +102,35 @@ All notable changes to this project are documented in this file. The format foll
   since `--page` there is `page_not_applicable`.
 
 ### Fixed
+
+- **ZIMO's CV meanings are applied only to a decoder whose CV8 reads 145.** The catalog is
+  ZIMO's, and every command used to name, range-check and gate on it whatever the decoder
+  was: on a PIKO SmartDecoder XP5 (CV8 = 162) `cv read 251` printed `serial_byte_1` for the
+  energy-store control, and `restore` gated on CV250-253 as a type and serial when they are
+  that decoder's settings. Catalog entries whose meaning is the NMRA standard's (CV1-9,
+  17-19, 21, 22, 27-29, 31-46, 65, 67-94, 105, 106) apply to every decoder; the rest only
+  to a ZIMO. CV8 is three-valued throughout: 145 is ZIMO, another value is another make,
+  and a CV8 that was not read or did not answer is unknown - never reported as either.
+  - `cv read` reads CV8 once more when a requested CV is ZIMO-specific (not when only NMRA
+    CVs are asked for, nor when CV8 was itself requested) and leaves those rows unnamed
+    unless it reads 145.
+  - `cv write` of a ZIMO-specific CV on the programming track reads CV8 first. On another
+    make neither ZIMO's name nor ZIMO's bound applies, so a value such as `cv write 56 150`
+    is no longer refused as `cv_out_of_range` there. When the maker is unknown - always on
+    the main track, where no POM read answers - ZIMO's bound still holds, and the refusal
+    says it is ZIMO's bound and the maker unknown.
+  - `backup` reads CV8 before the plan. Another make's backup reads and names the NMRA
+    CVs only. An unknown make's curated backup still reads ZIMO's CVs, but records them
+    unnamed (`cv0251`, `source: "sweep"`) instead of as named `catalog` rows.
+  - `restore` gates a non-ZIMO decoder on CV8 alone and plans with the NMRA entries only,
+    so an older non-ZIMO file's ZIMO-named rows (CV56, CV250-253, ...) are skipped unless
+    `--include-sweep`, where they used to be written - and are no longer refused or passed
+    on that file's `decoder_type` and `serial_bytes`.
+  - `diff` withholds ZIMO-only rows unless both sides read 145, and the online form now
+    reads live CV8 for that (one more service read), so a ZIMO file compared against
+    another make's decoder no longer compares that decoder's CVs under ZIMO's meanings.
+    The skip reason says which case it was: CV8 read and not 145, CV8 not known for one
+    side, or two sides that disagree.
 
 - **`cv write`'s confirmation retry is the command that was typed.** The suggested
   `--yes` retry dropped `--address`, `--target` and `--verify`/`--no-verify`, so on the main

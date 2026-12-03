@@ -1160,6 +1160,8 @@ Order of a run:
 2. Read CV31 and CV32. If either is non-zero the run aborts with `IndexPageRequiredError` (exit 9, code `index_page_required`) unless `--page` was given, which continues and records the page. **The tool never writes CV31/CV32 during a backup or a dry run** — a backup that changes decoder state is not a backup, and on POM the write would be blind with nothing to restore the previous page from.
 3. Read CV29. Not `ok` → abort (exit 9, code `decoder_not_responding`). The speed-table decision, `loco.kind` and the restore mask all depend on it.
 4. Read CV7, CV8, CV250–253 into `decoder`. A failure here is a hole, not an abort; the field is omitted.
+
+   *Amended (catalog by manufacturer):* CV8 is read first, as its own read right after CV29, because it decides the catalog view for the rest of the run. Most of the catalog is ZIMO's meaning of a CV number; only the entries marked `nmra = true` hold on every decoder. CV8 = 145 is ZIMO: the whole catalog is read and named, and CV250–253 are identity (`decoder_type`, `serial_bytes`). Any other CV8 is another make: only the NMRA entries are read and named, CV250–253 are not read at all (they are that decoder's settings), and `decoder` carries no `decoder_type` or `serial_bytes`. A CV8 that does not answer is unknown, which is neither: the curated run still reads ZIMO's CVs but records them unnamed with `source: "sweep"`, and the `decoder` block carries no type or serial. Both non-ZIMO cases emit `backup.zimo_catalog_withheld`.
 5. Read the rest of `curated_cvs(cat, cv29)` ascending, one at a time, through `Station.cv_read_many`.
 
 If `pom_read` is false, `--mode pom` aborts with `PomReadUnsupportedError` (exit 9, code `pom_read_unsupported`) and names the two remedies: enable RailCom on the decoder (CV29 bit 3 = 1, CV28 bits 0 and 1 set), or use `--mode service` with the loco on the programming track. There is no silent fallback: falling back to service mode would read a *different* locomotive if two are on the layout. **`--mode auto` never resolves to the main track for any CV operation.** It resolves to `service` unless `pom_read` has been measured `True`, which on the reference station it has not been. The previous rule resolved to `pom` when `pom_read` was true *or unprobed*, so the default silently selected the one path that returns nothing — and would keep doing so on any station that has never been probed.
@@ -1175,6 +1177,8 @@ Backup exits 9 when `complete` is false and lists the non-`ok` CVs; skips are li
 Before the first write of a mutating programming-track command, read and require:
 
 - **CV8 == the file's `decoder.manufacturer_id`** and **CV250 == the file's `decoder.decoder_type`**. A mismatch is a hard abort with no `--force`.
+
+  *Amended (catalog by manufacturer):* CV8 is checked first and decides how much of the rest is identity. CV250–253 are identity only when CV8 = 145; on any other make they are ordinary settings (a PIKO SmartDecoder XP5's CV251 is its energy store), and gating on them would refuse a restore because a setting changed. A decoder that is not a ZIMO is therefore gated on CV8 alone: CV250 is not read, `identity.decoder_type` is `null`, `identity.zimo` is `false`, and the run carries `restore.identity_degraded` with `details.reason = "not_zimo"` (the file-has-no-serial case is `"no_serial_in_file"`). Its plan uses the NMRA catalog entries only, so ZIMO-only rows are skipped unless `--include-sweep`.
 - **CV251..253 (serial) only when the file carries serial bytes and all three read back live.** Otherwise this degrades to a printed warning naming what did match, plus `--yes`. It cannot be an unskippable gate: those three CVs have **never been read on the reference hardware**, the backup example in this document shows CV253 as `no_response`, and an unsatisfiable safety gate is a broken tool. **Measure them before building restore** (see the open questions) and drop them from the gate if they do not answer.
 - A serial mismatch is overridable **only** by `--confirm=<the serial just read>`, never by `--force`. Restoring onto a replacement decoder and copying settings to a second locomotive are legitimate; a slip of the hand is not.
 
@@ -1198,7 +1202,7 @@ Timing, stated honestly: restore reads every CV first (~2.2 min for 77), writes 
 Preconditions, all checked before any write:
 
 1. `schema` is `railctl/backup/v1`.
-2. Live CV8 equals `decoder.manufacturer_id`, and CV250 plus the three serial bytes match. Any mismatch aborts (exit 9) unless `--force`, which downgrades the serial mismatch to a warning. An unreadable identity aborts rather than guesses. The raw serial bytes are compared, never a composed string.
+2. Live CV8 equals `decoder.manufacturer_id`, and - on a ZIMO only (CV8 = 145; see the stage 0 amendment) - CV250 plus the three serial bytes match. Any mismatch aborts (exit 9) unless `--force`, which downgrades the serial mismatch to a warning. An unreadable identity aborts rather than guesses. The raw serial bytes are compared, never a composed string.
 3. `summary.complete == false` aborts (exit 9) unless `--allow-incomplete`. Non-`ok` entries are never written either way.
 4. **Only when `DECODER_TYPE_CV` says the decoder is not MS-family:** live CV144 must read 0, because on MX decoders it is the programming lock. Non-zero aborts (exit 9); the user clears it, the tool does not. On MS decoders (including the MS450P22) CV144 is the confirmation jingle and is not a precondition at all.
 5. Live CV31/CV32 equal `page`. No write is performed to reach that state.
@@ -1206,7 +1210,7 @@ Preconditions, all checked before any write:
 7. Every value to be written is inside the catalog `min`/`max` (exit 9, code `cv_out_of_range` with the list otherwise).
 8. With `--with-address`: CV1, CV17, CV18 and CV29 must all be `ok` in the file (exit 9 otherwise). A partial address set produces an unreachable locomotive.
 
-Never-write set: {7, 8, 31, 32, 250, 251, 252, 253}. `source == "sweep"` entries are skipped unless `--include-sweep`, which warns that ZIMO uses several CVs as command triggers rather than stored settings.
+Never-write set: {7, 8, 31, 32, 250, 251, 252, 253}. *Amended (catalog by manufacturer):* CV250–253 are in it on a ZIMO only; on another make they are ZIMO-only rows like the rest, skipped unless `--include-sweep`. `source == "sweep"` entries are skipped unless `--include-sweep`, which warns that ZIMO uses several CVs as command triggers rather than stored settings.
 
 **Stages**, each fully verified before the next, because a later stage can destroy the ability to verify an earlier one:
 

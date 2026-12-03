@@ -25,7 +25,11 @@ import pytest
 from typer.testing import CliRunner
 
 from railctl.backup import SOURCE_SWEEP, CvRecord, ReadStatus
-from railctl.backup.plan import REASON_ZIMO_ONLY
+from railctl.backup.plan import (
+    reason_zimo_only_disagree,
+    reason_zimo_only_not_zimo,
+    reason_zimo_only_unknown,
+)
 from railctl.catalog import (
     ZIMO_MANUFACTURER_ID,
     catalog_for,
@@ -180,6 +184,122 @@ def test_cv_read_uses_a_requested_cv8_instead_of_reading_it_again(monkeypatch):
     assert fake.singleton_calls == []
 
 
+# -- cv write -------------------------------------------------------------------
+
+#: CV56 is ZIMO's `reg_pi`, 0..99 on a ZIMO; 150 is outside that and a byte.
+ZIMO_ONLY_CV = 56
+OUTSIDE_ZIMO_BOUND = 150
+INSIDE_ZIMO_BOUND = 50
+
+
+def _cv_write(monkeypatch, *argv: str, **fake_kwargs):
+    fake = cv_tests._install(monkeypatch, cv_tests.FakeCvStation(**fake_kwargs))
+    result = runner.invoke(app, ["cv", "write", *argv, "--format", "json"])
+    return fake, result
+
+
+def _written(fake) -> list[tuple[int, int]]:
+    return [(call["cv"], call["value"]) for call in fake.write_calls]
+
+
+def test_cv_write_holds_another_make_to_no_zimo_bound_and_no_zimo_name(monkeypatch):
+    fake, result = _cv_write(
+        monkeypatch, str(ZIMO_ONLY_CV), str(OUTSIDE_ZIMO_BOUND), read_values={8: PIKO}
+    )
+    assert result.exit_code == 0, result.stderr
+    assert _written(fake) == [(ZIMO_ONLY_CV, OUTSIDE_ZIMO_BOUND)]
+    assert [call["cv"] for call in fake.singleton_calls] == [8]
+    assert json.loads(result.stdout)["result"]["name"] == ""
+    (warning,) = _warnings(result, WARNING_ZIMO_NAMES_WITHHELD)
+    assert warning["details"] == {"cvs": [ZIMO_ONLY_CV], "manufacturer_id": PIKO, "zimo": False}
+    assert f"CV8 reads {PIKO}" in warning["message"]
+
+
+def test_cv_write_holds_a_zimo_to_zimos_bound(monkeypatch):
+    fake, result = _cv_write(
+        monkeypatch,
+        str(ZIMO_ONLY_CV),
+        str(OUTSIDE_ZIMO_BOUND),
+        read_values={8: ZIMO_MANUFACTURER_ID},
+    )
+    assert result.exit_code != 0
+    envelope = cv_tests._stderr_envelope(result)
+    assert envelope["code"] == "cv_out_of_range"
+    assert (envelope["details"]["zimo"], envelope["details"]["max"]) == (True, 99)
+    assert "on a ZIMO" in envelope["message"]
+    assert _written(fake) == []
+
+
+def test_cv_write_names_a_zimo_cv_on_a_zimo(monkeypatch):
+    fake, result = _cv_write(
+        monkeypatch,
+        str(ZIMO_ONLY_CV),
+        str(INSIDE_ZIMO_BOUND),
+        read_values={8: ZIMO_MANUFACTURER_ID},
+    )
+    assert result.exit_code == 0, result.stderr
+    assert json.loads(result.stdout)["result"]["name"] == "reg_pi"
+    assert _warnings(result, WARNING_ZIMO_NAMES_WITHHELD) == []
+    assert _written(fake) == [(ZIMO_ONLY_CV, INSIDE_ZIMO_BOUND)]
+
+
+def test_cv_write_with_a_silent_cv8_keeps_zimos_bound_and_calls_the_maker_unknown(monkeypatch):
+    fake, result = _cv_write(
+        monkeypatch,
+        str(ZIMO_ONLY_CV),
+        str(OUTSIDE_ZIMO_BOUND),
+        read_errors={8: _silent(8)},
+    )
+    assert result.exit_code != 0
+    envelope = cv_tests._stderr_envelope(result)
+    assert envelope["code"] == "cv_out_of_range"
+    assert envelope["details"]["zimo"] is None
+    assert "unknown" in envelope["message"]
+    assert "not ZIMO" not in envelope["message"]
+    assert _written(fake) == []
+
+
+def test_cv_write_with_a_silent_cv8_writes_inside_zimos_bound_but_unnamed(monkeypatch):
+    fake, result = _cv_write(
+        monkeypatch,
+        str(ZIMO_ONLY_CV),
+        str(INSIDE_ZIMO_BOUND),
+        read_errors={8: _silent(8)},
+    )
+    assert result.exit_code == 0, result.stderr
+    assert _written(fake) == [(ZIMO_ONLY_CV, INSIDE_ZIMO_BOUND)]
+    assert json.loads(result.stdout)["result"]["name"] == ""
+    (warning,) = _warnings(result, WARNING_ZIMO_NAMES_WITHHELD)
+    assert warning["details"]["zimo"] is None
+    assert "unknown" in warning["message"]
+
+
+def test_cv_write_on_the_main_track_says_the_bound_is_zimos_and_the_maker_unknown(monkeypatch):
+    fake, result = _cv_write(
+        monkeypatch,
+        str(ZIMO_ONLY_CV),
+        str(OUTSIDE_ZIMO_BOUND),
+        "--track",
+        "main",
+        "--address",
+        "3",
+    )
+    assert result.exit_code != 0
+    envelope = cv_tests._stderr_envelope(result)
+    assert envelope["code"] == "cv_out_of_range"
+    assert envelope["details"]["zimo"] is None
+    assert "main track" in envelope["message"] and "programming track" in envelope["hint"]
+    # Refused before the station was used at all.
+    assert (fake.singleton_calls, fake.write_calls, fake.status_calls) == ([], [], 0)
+
+
+def test_cv_write_of_an_nmra_cv_costs_no_cv8_read(monkeypatch):
+    fake, result = _cv_write(monkeypatch, "3", "20")
+    assert result.exit_code == 0, result.stderr
+    assert fake.singleton_calls == []
+    assert json.loads(result.stdout)["result"]["name"] == "accel_rate"
+
+
 # -- backup ---------------------------------------------------------------------
 
 
@@ -190,6 +310,10 @@ def _backup(monkeypatch, tmp_path, *extra: str, **fake_kwargs):
         app, ["backup", "--address", "3", "--out", str(out), "--format", "json", *extra]
     )
     return fake, result, out
+
+
+#: The backup warning (and ndjson event) for a decoder not known to be a ZIMO.
+ZIMO_WITHHELD = "backup.zimo_catalog_withheld"
 
 
 def _asked(fake) -> list[int]:
@@ -249,6 +373,61 @@ def test_another_makes_sweep_leaves_zimos_cvs_unnamed(monkeypatch, tmp_path):
     rows = {row["cv"]: row for row in json.loads(out.read_text(encoding="utf-8"))["cvs"]}
     assert (rows[251]["name"], rows[251]["source"]) == ("cv0251", SOURCE_SWEEP)
     assert rows[29]["name"] == "config_flags"
+    # The warning names exactly the ZIMO CVs the sweep read unnamed - those
+    # inside its bound - and says they were read, not skipped.
+    bound = json.loads(out.read_text(encoding="utf-8"))["sweep_range"][1]
+    (warning,) = _warnings(result, ZIMO_WITHHELD)
+    assert warning["details"] == {
+        "manufacturer_id": PIKO,
+        "zimo": False,
+        "cvs": sorted(cv for cv in zimo_specific_cvs(CATALOG) if cv <= bound),
+    }
+    assert "recorded unnamed (source sweep)" in warning["message"]
+    assert "were not read" not in warning["message"]
+
+
+def test_an_unknown_makes_sweep_says_unknown_and_lists_what_it_read_unnamed(monkeypatch, tmp_path):
+    backup_tests._fake_clock(monkeypatch)
+    _fake, result, out = _backup(
+        monkeypatch, tmp_path, "--all", "--yes", read_errors={8: _silent(8)}
+    )
+    # CV8 is a hole, so the file is incomplete - and still delivered.
+    assert result.exit_code != 0
+    bound = json.loads(out.read_text(encoding="utf-8"))["sweep_range"][1]
+    (warning,) = _warnings(result, ZIMO_WITHHELD)
+    assert warning["details"] == {
+        "manufacturer_id": None,
+        "zimo": None,
+        "cvs": sorted(cv for cv in zimo_specific_cvs(CATALOG) if cv <= bound),
+    }
+    assert "unknown" in warning["message"]
+    assert "not ZIMO's" not in warning["message"]
+
+
+def _ndjson_withheld(monkeypatch, tmp_path, **fake_kwargs) -> list[dict[str, object]]:
+    backup_tests._install(monkeypatch, backup_tests.FakeBackupStation(**fake_kwargs))
+    out = tmp_path / "stream.json"
+    result = runner.invoke(
+        app, ["backup", "--address", "3", "--out", str(out), "--format", "ndjson"]
+    )
+    lines = backup_tests._ndjson_lines(result.stdout)
+    return [line for line in lines if line["type"] == "event" and line["name"] == ZIMO_WITHHELD]
+
+
+def test_an_ndjson_backup_of_another_make_streams_the_withheld_event(monkeypatch, tmp_path):
+    (event,) = _ndjson_withheld(monkeypatch, tmp_path, read_values={8: PIKO, 7: PIKO_VERSION})
+    assert (event["details"]["manufacturer_id"], event["details"]["zimo"]) == (PIKO, False)
+    assert 251 in event["details"]["cvs"]
+
+
+def test_an_ndjson_backup_of_an_unknown_make_streams_the_withheld_event(monkeypatch, tmp_path):
+    (event,) = _ndjson_withheld(monkeypatch, tmp_path, read_errors={8: _silent(8)})
+    assert (event["details"]["manufacturer_id"], event["details"]["zimo"]) == (None, None)
+    assert 251 in event["details"]["cvs"]
+
+
+def test_an_ndjson_backup_of_a_zimo_streams_no_withheld_event(monkeypatch, tmp_path):
+    assert _ndjson_withheld(monkeypatch, tmp_path) == []
 
 
 # -- restore --------------------------------------------------------------------
@@ -317,7 +496,7 @@ def test_an_old_file_of_another_make_is_neither_refused_nor_passed_on_its_settin
     rows = restore_tests.rows_by_cv(restore_tests.payload(result))
     for cv in (56, 251):
         assert rows[cv]["action"] == "skip"
-        assert rows[cv]["reason"] == REASON_ZIMO_ONLY
+        assert rows[cv]["reason"] == reason_zimo_only_not_zimo(PIKO)
         # The file's ZIMO name is not repeated for a decoder that is not one.
         assert rows[cv]["name"] == ""
     assert not {write.cv for write in fake.writes} & {56, 250, 251, 252, 253}
@@ -355,23 +534,34 @@ def _zimo_row(value: int) -> tuple[CvRecord, ...]:
 
 
 @pytest.mark.parametrize(
-    ("decoder", "zimo_compared"),
+    ("decoder", "reason"),
     [
-        ({"manufacturer_id": ZIMO_MANUFACTURER_ID, "decoder_type": 6}, True),
-        ({"manufacturer_id": PIKO}, False),
-        ({}, False),
+        ({"manufacturer_id": ZIMO_MANUFACTURER_ID, "decoder_type": 6}, None),
+        ({"manufacturer_id": PIKO}, reason_zimo_only_not_zimo(PIKO)),
+        ({}, reason_zimo_only_unknown("the file or the other file")),
     ],
     ids=["zimo", "other", "unknown"],
 )
-def test_diff_compares_a_zimo_cv_only_for_a_zimo(monkeypatch, tmp_path, decoder, zimo_compared):
+def test_diff_compares_a_zimo_cv_only_for_a_zimo(monkeypatch, tmp_path, decoder, reason):
     diff_tests.boom_open(monkeypatch)
     left = diff_tests.file_a(tmp_path, decoder=decoder, cvs=_zimo_row(40))
     right = diff_tests.file_b(tmp_path, decoder=decoder, cvs=_zimo_row(45))
     row = diff_tests.rows_by_cv(diff_tests.payload(diff_tests.invoke(str(left), str(right))))[56]
-    if zimo_compared:
+    if reason is None:
         assert (row["action"], row["name"]) == ("write", "reg_pi")
     else:
-        assert (row["action"], row["reason"], row["name"]) == ("skip", REASON_ZIMO_ONLY, "")
+        assert (row["action"], row["reason"], row["name"]) == ("skip", reason, "")
+
+
+def test_an_unknown_makes_diff_never_says_cv8_is_not_145(monkeypatch, tmp_path):
+    # Neither file recorded CV8: nothing measured it, so the reason must not
+    # read as a measurement that the decoder is not a ZIMO.
+    diff_tests.boom_open(monkeypatch)
+    left = diff_tests.file_a(tmp_path, decoder={}, cvs=_zimo_row(40))
+    right = diff_tests.file_b(tmp_path, decoder={}, cvs=_zimo_row(45))
+    row = diff_tests.rows_by_cv(diff_tests.payload(diff_tests.invoke(str(left), str(right))))[56]
+    assert "not known" in row["reason"]
+    assert "not ZIMO's" not in row["reason"]
 
 
 def test_diff_of_two_makes_applies_neither_makes_names(monkeypatch, tmp_path):
@@ -381,16 +571,66 @@ def test_diff_of_two_makes_applies_neither_makes_names(monkeypatch, tmp_path):
     )
     right = diff_tests.file_b(tmp_path, decoder={"manufacturer_id": PIKO}, cvs=_zimo_row(45))
     row = diff_tests.rows_by_cv(diff_tests.payload(diff_tests.invoke(str(left), str(right))))[56]
-    assert (row["action"], row["reason"]) == ("skip", REASON_ZIMO_ONLY)
+    expected = reason_zimo_only_disagree(ZIMO_MANUFACTURER_ID, PIKO, "the other file")
+    assert (row["action"], row["reason"], row["name"]) == ("skip", expected, "")
 
 
 def test_online_diff_of_another_makes_file_does_not_read_its_zimo_cvs(monkeypatch, tmp_path):
-    fake = diff_tests.install(monkeypatch, diff_tests.FakeDiffStation(values={56: 45}))
+    fake = diff_tests.install(monkeypatch, diff_tests.FakeDiffStation(values={8: PIKO, 56: 45}))
     path = diff_tests.file_a(tmp_path, decoder={"manufacturer_id": PIKO}, cvs=_zimo_row(40))
     result = diff_tests.invoke(str(path))
     assert result.exit_code == 0, result.stderr
     assert 56 not in [cv for batch in fake.batches for cv in batch]
-    assert diff_tests.rows_by_cv(diff_tests.payload(result))[56]["reason"] == REASON_ZIMO_ONLY
+    row = diff_tests.rows_by_cv(diff_tests.payload(result))[56]
+    assert row["reason"] == reason_zimo_only_not_zimo(PIKO)
+
+
+def test_online_diff_of_a_zimo_file_against_a_zimo_compares_its_zimo_cvs(monkeypatch, tmp_path):
+    fake = diff_tests.install(monkeypatch, diff_tests.FakeDiffStation(values={56: 45}))
+    path = diff_tests.file_a(
+        tmp_path, decoder={"manufacturer_id": ZIMO_MANUFACTURER_ID}, cvs=_zimo_row(40)
+    )
+    result = diff_tests.invoke(str(path))
+    assert result.exit_code == 0, result.stderr
+    assert 8 in fake.reads
+    assert 56 in [cv for batch in fake.batches for cv in batch]
+    row = diff_tests.rows_by_cv(diff_tests.payload(result))[56]
+    assert (row["action"], row["name"]) == ("write", "reg_pi")
+
+
+def test_online_diff_of_a_zimo_file_against_another_make_reads_no_zimo_cv(monkeypatch, tmp_path):
+    # The file is a ZIMO's, the decoder on the track is a PIKO: its CV56 is
+    # not ZIMO's reg_pi, and the file's say-so does not make it one.
+    fake = diff_tests.install(monkeypatch, diff_tests.FakeDiffStation(values={8: PIKO, 56: 45}))
+    path = diff_tests.file_a(
+        tmp_path, decoder={"manufacturer_id": ZIMO_MANUFACTURER_ID}, cvs=_zimo_row(40)
+    )
+    result = diff_tests.invoke(str(path))
+    assert result.exit_code == 0, result.stderr
+    assert 56 not in [cv for batch in fake.batches for cv in batch]
+    row = diff_tests.rows_by_cv(diff_tests.payload(result))[56]
+    expected = reason_zimo_only_disagree(ZIMO_MANUFACTURER_ID, PIKO, "the decoder")
+    assert (row["action"], row["reason"], row["name"]) == ("skip", expected, "")
+
+
+def test_online_diff_with_a_silent_live_cv8_treats_the_decoder_as_unknown(monkeypatch, tmp_path):
+    fake = diff_tests.install(
+        monkeypatch,
+        diff_tests.FakeDiffStation(values={56: 45}, read_errors={8: _silent(8)}),
+    )
+    path = diff_tests.file_a(
+        tmp_path, decoder={"manufacturer_id": ZIMO_MANUFACTURER_ID}, cvs=_zimo_row(40)
+    )
+    result = diff_tests.invoke(str(path))
+    # CV8's silence is not the diff's failure: the comparison completes.
+    assert result.exit_code == 0, result.stderr
+    assert 56 not in [cv for batch in fake.batches for cv in batch]
+    row = diff_tests.rows_by_cv(diff_tests.payload(result))[56]
+    assert (row["action"], row["reason"], row["name"]) == (
+        "skip",
+        reason_zimo_only_unknown("the decoder"),
+        "",
+    )
 
 
 def test_a_zimo_only_hole_is_reported_as_withheld_not_unreadable(monkeypatch, tmp_path):
@@ -405,4 +645,4 @@ def test_a_zimo_only_hole_is_reported_as_withheld_not_unreadable(monkeypatch, tm
     left = diff_tests.file_a(tmp_path, decoder={"manufacturer_id": PIKO}, cvs=rows)
     right = diff_tests.file_b(tmp_path, decoder={"manufacturer_id": PIKO}, cvs=rows)
     body = diff_tests.payload(diff_tests.invoke(str(left), str(right)))
-    assert diff_tests.rows_by_cv(body)[56]["reason"] == REASON_ZIMO_ONLY
+    assert diff_tests.rows_by_cv(body)[56]["reason"] == reason_zimo_only_not_zimo(PIKO)
