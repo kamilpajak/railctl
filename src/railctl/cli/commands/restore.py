@@ -30,7 +30,9 @@ Four properties are load-bearing here rather than emergent:
   answer after all"), which is what turned the design's printed warning into a
   gate. A file with no serial bytes is a legitimate hole and degrades to a
   warning naming what did match; an identity CV that cannot be READ aborts
-  rather than guesses;
+  rather than guesses. CV250-253 are identity on a ZIMO ONLY: when live CV8
+  (already equal to the file's) is not 145, the gate stops at CV8, says so in
+  the same degraded warning, and the plan uses the NMRA catalog entries alone;
 * **a real restore DOES write CV31/CV32, and this is the one command that
   does.** Every write goes out with the file's `page`, because on the service
   path a write to a CV in 257..512 is refused outright without one, and
@@ -98,7 +100,13 @@ from railctl.backup import (
     read_backup,
 )
 from railctl.backup.plan import STAGES
-from railctl.catalog import load_catalog
+from railctl.catalog import (
+    ZIMO_MANUFACTURER_ID,
+    catalog_for,
+    is_zimo,
+    load_catalog,
+    zimo_specific_cvs,
+)
 from railctl.cli._errors import OutputContext, leave, report_for, run, usage_report
 from railctl.cli._meta import (
     RESTORE_ALLOW_INCOMPLETE_OPT,
@@ -225,6 +233,9 @@ RECOVERY: Final[str] = (
 )
 
 WARNING_IDENTITY_DEGRADED: Final[str] = "restore.identity_degraded"
+#: `details["reason"]` on that warning: which half of the gate did not run.
+DEGRADED_NO_SERIAL: Final[str] = "no_serial_in_file"
+DEGRADED_NOT_ZIMO: Final[str] = "not_zimo"
 WARNING_IDENTITY_OVERRIDDEN: Final[str] = "restore.identity_overridden"
 WARNING_FILE_INCOMPLETE: Final[str] = "restore.file_incomplete"
 
@@ -391,9 +402,16 @@ class IdentityCheck:
     """
 
     manufacturer_id: int
-    decoder_type: int
+    decoder_type: int | None
     serial: tuple[int, ...] | None
     overridden: bool = False
+    #: Whether CV8 read 145. Only then are CV250-253 identity at all: on a
+    #: ZIMO they are the decoder type and the serial bytes, on another make
+    #: they are ordinary settings (a PIKO XP5's CV251 is its energy store),
+    #: and gating on them would refuse a restore because a setting changed and
+    #: pass one because two decoders happen to share a configuration. Not
+    #: three-valued here: the gate reads CV8 or aborts, so it is always known.
+    zimo: bool = True
 
     @property
     def degraded(self) -> bool:
@@ -452,10 +470,25 @@ def check_identity(
     Runs once per command, before any write and before a `--dry-run` prints
     anything: a dry run that skipped the gate would report a plan for the
     wrong locomotive, which is worse than no plan at all.
+
+    CV8 is checked first, and it decides how much of the rest is identity: a
+    decoder that is not a ZIMO is gated on CV8 alone, because CV250-253 are
+    ZIMO's type and serial and another make's settings (see `IdentityCheck`).
+    That is a weaker gate, said out loud by the degraded warning, never a
+    silent pass - and an older file of such a decoder, whose `decoder_type`
+    and `serial_bytes` were written from those settings, is neither refused
+    nor passed on them.
     """
     decoder = document.decoder
     values: dict[str, int] = {}
     for field, cv in IDENTITY_FIELD_CVS:
+        if field != "manufacturer_id" and not is_zimo(values["manufacturer_id"]):
+            return IdentityCheck(
+                manufacturer_id=values["manufacturer_id"],
+                decoder_type=None,
+                serial=None,
+                zimo=False,
+            )
         expected = decoder.get(field)
         if expected is None:
             raise DecoderIdentityMismatchError(
@@ -583,7 +616,10 @@ class _RestoreRun:
         on_stage: Callable[[str, Sequence[PlannedWrite], Sequence[Mismatch]], None] | None = None,
     ) -> None:
         self.plan = plan
+        #: The whole catalog until the gate has read CV8, the view that
+        #: applies to that decoder afterwards (see `execute`).
         self._catalog = catalog
+        self._zimo_only: frozenset[int] = frozenset()
         self._on_start = on_start
         self._on_cv = on_cv
         self._on_stage = on_stage
@@ -605,6 +641,13 @@ class _RestoreRun:
         self.identity = check_identity(
             station, self.plan.document, confirm_token=self.plan.invocation.confirm_token
         )
+        # From here on the catalog is the one that applies to the decoder the
+        # gate just read: ZIMO's whole catalog on a ZIMO, the NMRA entries on
+        # anything else - so a ZIMO range is never enforced on, and a ZIMO
+        # name never printed for, a CV that means something else there.
+        full = self._catalog
+        self._catalog = catalog_for(full, self.identity.manufacturer_id)
+        self._zimo_only = frozenset() if self.identity.zimo else zimo_specific_cvs(full)
         self._require_page(station)
         prior = self._require_unlocked(station, self.identity.decoder_type)
         live = self._read_live(station, prior)
@@ -618,6 +661,7 @@ class _RestoreRun:
             with_address=self.plan.invocation.with_address,
             merge_cv29=self.plan.invocation.merge_cv29,
             include_sweep=self.plan.invocation.include_sweep,
+            zimo_only=self._zimo_only,
         )
         if self._on_start is not None:
             self._on_start(self)
@@ -661,13 +705,14 @@ class _RestoreRun:
             )
         self.page = (live[0], live[1])
 
-    def _require_unlocked(self, station: Station, decoder_type: int) -> dict[int, int]:
+    def _require_unlocked(self, station: Station, decoder_type: int | None) -> dict[int, int]:
         """CV144 must read 0 - but only on a family that reads it as the lock.
 
         Returns the live values this check already read, so the probe pass
-        below does not pay for CV144 twice. On the MS family (and on an
-        unread decoder type, which cannot happen here because the gate above
-        just read one) CV144 is the confirmation jingle and no precondition
+        below does not pay for CV144 twice. On the MS family CV144 is the
+        confirmation jingle, and on a decoder that is not a ZIMO (`None`: the
+        gate did not read CV250, because it is no type there) CV144 is not
+        ZIMO's lock either - both are no precondition
         at all - `station.treats_cv144_as_lock` owns that decision, and
         `decoder_type` comes from the gate rather than being re-read.
         """
@@ -911,10 +956,13 @@ def _identity_json(identity: IdentityCheck) -> dict[str, object]:
     `execute` sets `identity` before anything else in a run can fail."""
     return {
         "manufacturer_id": identity.manufacturer_id,
+        # `null` on a decoder that is not a ZIMO: CV250 was not read, because
+        # there it is a setting and not a type.
         "decoder_type": identity.decoder_type,
         "serial": None if identity.serial is None else list(identity.serial),
         "serial_checked": not identity.degraded,
         "serial_overridden": identity.overridden,
+        "zimo": identity.zimo,
     }
 
 
@@ -979,7 +1027,17 @@ def attach_warnings(outcome: CommandResult, state: _RestoreRun) -> None:
     # `execute` sets `identity` before anything else in a run can fail, and
     # warnings are attached only to a run that finished, so this is never None.
     identity = state.identity
-    if identity.degraded:
+    if not identity.zimo:
+        outcome.warn(
+            WARNING_IDENTITY_DEGRADED,
+            f"CV8 = {identity.manufacturer_id} matched the file, and that is the whole gate: "
+            f"this decoder is not a ZIMO (CV8 is not {ZIMO_MANUFACTURER_ID}), so CV250-253 "
+            f"are its settings rather than a decoder type and serial, and nothing told this "
+            f"decoder apart from another of the same make",
+            manufacturer_id=identity.manufacturer_id,
+            reason=DEGRADED_NOT_ZIMO,
+        )
+    elif identity.degraded:
         outcome.warn(
             WARNING_IDENTITY_DEGRADED,
             f"the file carries no {SERIAL_FIELD}, so the serial half of the identity gate "
@@ -987,6 +1045,7 @@ def attach_warnings(outcome: CommandResult, state: _RestoreRun) -> None:
             f"{identity.decoder_type} did match",
             manufacturer_id=identity.manufacturer_id,
             decoder_type=identity.decoder_type,
+            reason=DEGRADED_NO_SERIAL,
         )
     if identity.overridden:
         outcome.warn(

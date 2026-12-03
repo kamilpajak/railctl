@@ -1,11 +1,14 @@
 # src/railctl/cli/commands/backup.py
 """`railctl backup` - the CV backup (design C6, milestones M9 and M11).
 
-The run order is the design's, verbatim: capabilities (already loaded by
-`open_station`), the CV31/CV32 index selectors as singleton reads, CV29, the
-identity CVs (CV7, CV8, CV250-253), then the rest of the planned list
-ascending through `Station.cv_read_many`. Nothing read in an earlier step is
-re-read.
+The run order is the design's with one move: capabilities (already loaded by
+`open_station`), the CV31/CV32 index selectors as singleton reads, CV29, then
+CV8 as a singleton, then the remaining identity CVs (CV7, and CV250-253 when
+they are planned), then the rest of the planned list ascending through
+`Station.cv_read_many`. Nothing read in an earlier step is re-read. CV8 moved
+ahead of the plan because the plan depends on it: the catalog is ZIMO's, and
+on a decoder of another make (CV8 not 145) only its NMRA-standard entries are
+read and named - see `_Collection._adopt_manufacturer` for the three cases.
 
 `--all` (M11) changes exactly one thing about that: the planned list is every
 CV inside `_sweep.sweep_bound` instead of the 80 the catalog names, so a
@@ -64,7 +67,6 @@ from railctl import __version__
 from railctl.backup import (
     BACKUP_SCHEMA,
     NOT_ATTEMPTED_DETAIL,
-    SOURCE_CATALOG,
     STDOUT_TARGET,
     SWEEP_CAVEATS,
     BackupDocument,
@@ -75,7 +77,17 @@ from railctl.backup import (
     write_backup,
     write_backup_to,
 )
-from railctl.catalog import CATALOG_FAMILY, CATALOG_SCHEMA, curated_cvs, load_catalog
+from railctl.catalog import (
+    CATALOG_FAMILY,
+    CATALOG_SCHEMA,
+    MANUFACTURER_CV,
+    ZIMO_MANUFACTURER_ID,
+    catalog_for,
+    curated_cvs,
+    is_zimo,
+    load_catalog,
+    zimo_specific_cvs,
+)
 from railctl.cli._errors import OutputContext, leave, report_for, run, usage_report
 from railctl.cli._meta import (
     BACKUP_ALL_OPT,
@@ -257,7 +269,9 @@ NEUTRAL_PAGES: Final[frozenset[CvPage]] = frozenset({(0, 0), (0, 1)})
 
 #: The design's step 4, in read order: CV7/CV8 (version, manufacturer) and
 #: CV250-253 (decoder type and the three serial bytes) fill the `decoder`
-#: block. A failure here is a hole in that block, never an abort.
+#: block. A failure here is a hole in that block, never an abort. CV8 is read
+#: as a singleton ahead of the rest (it decides the plan), and CV250-253 are
+#: in a run's plan only when the decoder is a ZIMO or of unknown make.
 IDENTITY_CVS: Final[tuple[int, ...]] = (7, 8, 250, 251, 252, 253)
 
 #: `decoder` block field -> the CV it is read from. `serial_bytes` is built
@@ -268,6 +282,11 @@ DECODER_FIELD_CVS: Final[tuple[tuple[str, int], ...]] = (
     ("decoder_type", 250),
 )
 SERIAL_CVS: Final[tuple[int, ...]] = (251, 252, 253)
+
+#: The `decoder` fields that are ZIMO's meaning of their CV and are written
+#: only for a ZIMO (see `_decoder_block`). `manufacturer_id` and
+#: `decoder_version` are NMRA's CV8 and CV7 and hold on any decoder.
+ZIMO_DECODER_FIELDS: Final[frozenset[str]] = frozenset({"decoder_type"})
 
 #: What an interrupted ndjson run exits with - read off the class, exactly as
 #: `commands/monitor.py` does, so this file and `errors.py` cannot disagree.
@@ -666,7 +685,16 @@ class _Collection:
         on_cv: Callable[[CvRecord, CvResult | None], None] | None = None,
     ) -> None:
         self._station = station
-        self._catalog = catalog
+        self._full_catalog = catalog
+        #: What CV8 read, or `None` until it has - and for good if it did not
+        #: answer. Unknown is neither ZIMO nor not-ZIMO, see `_adopt_manufacturer`.
+        self.manufacturer_id: int | None = None
+        #: The entries that decide what is READ (the curated plan) and what a
+        #: row is CALLED. They differ only for an unknown manufacturer, which
+        #: still reads ZIMO's CVs and names none of them. Both start at the
+        #: NMRA view, so nothing named before CV8 is read can carry a ZIMO name.
+        self._catalog = catalog_for(catalog, None)
+        self._name_catalog = self._catalog
         self.mode = mode
         #: The sweep's bound, or `None` for a curated run. Decided before this
         #: object exists, because it needs measured capabilities and an
@@ -708,6 +736,12 @@ class _Collection:
             self.page_mismatch = self._declared_page
         self.page = page
         config_29 = self._singleton(29)
+        # CV8 before the plan, because the plan depends on it: ZIMO's catalog
+        # is ZIMO's meaning of those CV numbers and nobody else's. Unlike the
+        # selectors and CV29 its failure does not abort - it is a hole in the
+        # decoder block, exactly as it was when CV8 rode in the identity batch.
+        manufacturer = self._soft_singleton(MANUFACTURER_CV)
+        self._adopt_manufacturer(manufacturer)
         planned = self._planned_cvs(config_29.value)
         self.planned = tuple(planned)
         # For a sweep this is a fact about the RANGE, not about CV29 bit 4:
@@ -722,6 +756,11 @@ class _Collection:
             self._on_start(len(planned), self.mode)
         for result in (selector_31, selector_32, config_29):
             self._record_result(result)
+        # CV8 is an NMRA entry, so its name is the same in every view.
+        self._record(
+            record_for(manufacturer, source=self.name_source(MANUFACTURER_CV)[1]),
+            manufacturer.result,
+        )
         if self._sweep_to is None:
             # A sweep asks only for CVs inside its own bound, so nothing is
             # ever out of range there and `_bound_detail` has nothing to
@@ -757,21 +796,60 @@ class _Collection:
             return list(range(1, self._sweep_to + 1))
         return curated_cvs(self._catalog, cv29)
 
+    def _adopt_manufacturer(self, outcome: CvReadOutcome) -> None:
+        """Decide, from CV8, which catalog entries this run reads and names.
+
+        ZIMO (145): all of them, as before. Another maker: the NMRA entries
+        only - ZIMO's CV250-253, CV56, CV265 and the rest mean other things
+        there and are neither read by a curated run nor named by a sweep.
+        Unknown (CV8 silent or failed): NEITHER answer. The curated run still
+        reads ZIMO's CVs, because the decoder may well be one and a backup
+        that dropped them would lose data on a guess, but it names none of
+        them: those rows are `cv0251`-style and marked `sweep`, the shape a
+        value nothing documents already has, so `restore` will not write them
+        back without `--include-sweep`.
+        """
+        if outcome.result is not None:
+            self.manufacturer_id = outcome.result.value
+        zimo = is_zimo(self.manufacturer_id)
+        self._name_catalog = catalog_for(self._full_catalog, self.manufacturer_id)
+        self._catalog = self._full_catalog if zimo is None else self._name_catalog
+
+    def withheld(self) -> tuple[int, ...]:
+        """The ZIMO-specific CVs of this run's set that carry no ZIMO name:
+        read unnamed for an unknown maker, not read by a curated run of
+        another one. Empty for a ZIMO, and before CV8 was asked."""
+        if is_zimo(self.manufacturer_id) or self.planned is None:
+            return ()
+        zimo_only = zimo_specific_cvs(self._full_catalog)
+        if self._sweep_to is not None:
+            return tuple(cv for cv in self.planned if cv in zimo_only)
+        return tuple(sorted(zimo_only))
+
     def name_source(self, cv: int) -> tuple[str, str]:
         """The `name` and `source` one CV's row carries.
 
-        A sweep keeps the catalog's slug where there is one - so its file
-        diffs against a curated backup by name - and calls the rest
+        The catalog's slug where the entries that apply to THIS decoder name
+        it - so a sweep's file diffs against a curated backup by name - and
         `cv0617`, marked `sweep` so `restore` can refuse to write back a
-        value nothing documents. A curated run only ever visits catalog CVs,
-        so a KeyError there is a bug, not a data question.
+        value nothing documents, everywhere else. On a curated run of a ZIMO
+        or of another maker every planned CV is named; the unnamed ones are
+        ZIMO's CVs read for a decoder whose maker is unknown.
         """
-        if self._sweep_to is not None:
-            return sweep_name(cv, self._catalog)
-        return self._catalog[cv].slug, SOURCE_CATALOG
+        return sweep_name(cv, self._name_catalog)
 
     def name_for(self, cv: int) -> str:
         return self.name_source(cv)[0]
+
+    def _soft_singleton(self, cv: int) -> CvReadOutcome:
+        """One `cv_read` whose failure is a HOLE, not an abort - the outcome
+        a batch would have produced for it."""
+        spec = CvSpec(cv=cv, name=self.name_for(cv))
+        try:
+            result = self._station.cv_read(cv, address=self._read_address, mode=self.mode)
+        except RailctlError as exc:
+            return CvReadOutcome(spec=spec, result=None, error=exc)
+        return CvReadOutcome(spec=spec, result=result, error=None)
 
     def _singleton(self, cv: int) -> CvResult:
         """One `cv_read` whose failure ABORTS the run: without the page and
@@ -819,14 +897,27 @@ class _Collection:
 
 def _decoder_block(records: Mapping[int, CvRecord]) -> dict[str, object]:
     """The `decoder` block, holes omitted: a field whose CV did not answer is
-    absent, and `serial_bytes` exists only when all three bytes are `ok`."""
+    absent, and `serial_bytes` exists only when all three bytes are `ok`.
+
+    `decoder_type` and `serial_bytes` are ZIMO's meanings of CV250-253 and are
+    written only for a decoder whose CV8 read 145. Another maker's CV250-253
+    are settings (a PIKO XP5's CV251 is its energy store), and a file that
+    called them a type and a serial would hand `restore` an identity gate over
+    configuration bytes; an unknown maker's are not known to be either. Both
+    stay absent then - the reader already accepts that, it is a v1 file."""
     block: dict[str, object] = {}
+    zimo = False
     for field, cv in DECODER_FIELD_CVS:
         record = records.get(cv)
-        if record is not None and record.value is not None:
-            block[field] = record.value
+        if record is None or record.value is None:
+            continue
+        if field == "manufacturer_id":
+            zimo = is_zimo(record.value) is True
+        if field in ZIMO_DECODER_FIELDS and not zimo:
+            continue
+        block[field] = record.value
     serial = [records.get(cv) for cv in SERIAL_CVS]
-    if all(record is not None and record.value is not None for record in serial):
+    if zimo and all(record is not None and record.value is not None for record in serial):
         block["serial_bytes"] = [record.value for record in serial]  # type: ignore[union-attr]
     return block
 
@@ -1138,6 +1229,51 @@ def _mismatch_details(collection: _Collection) -> dict[str, object]:
     return {"declared": list(declared), "read": list(read)}
 
 
+#: Said when the run's decoder is not known to be a ZIMO, so some of the
+#: catalog was not applied - one name on both channels, like the page mismatch.
+_ZIMO_WITHHELD_EVENT: Final[str] = "backup.zimo_catalog_withheld"
+
+
+def zimo_withheld_report(collection: _Collection) -> tuple[str, dict[str, object]] | None:
+    """The warning for a run whose decoder is not known to be a ZIMO, or `None`.
+
+    Its two shapes say which of the two it was, because they are different
+    facts with different remedies: a decoder of another make was MEASURED,
+    and its backup is complete with the NMRA CVs; an unknown one was not, and
+    a rerun that gets CV8 to answer is the fix.
+    """
+    withheld = collection.withheld()
+    if not withheld:
+        return None
+    manufacturer = collection.manufacturer_id
+    listed = ", ".join(f"CV{cv}" for cv in withheld[:INCOMPLETE_LIST_MAX])
+    if len(withheld) > INCOMPLETE_LIST_MAX:
+        listed += f" and {len(withheld) - INCOMPLETE_LIST_MAX} more"
+    details: dict[str, object] = {
+        "manufacturer_id": manufacturer,
+        "zimo": is_zimo(manufacturer),
+        "cvs": list(withheld),
+    }
+    if manufacturer is None:
+        return (
+            f"CV8 did not answer, so who made this decoder is unknown - not ZIMO and not "
+            f"another make. ZIMO's catalog names were not applied: {listed} are recorded "
+            f"unnamed (source sweep), and the decoder block carries no decoder_type or "
+            f"serial_bytes; back it up again once CV8 answers",
+            details,
+        )
+    if collection.sweep_range is not None:
+        what = f"{listed} are recorded unnamed (source sweep)"
+    else:
+        what = f"{listed} were not read; `--all` reads every CV, unnamed"
+    return (
+        f"CV8 reads {manufacturer}, not ZIMO's {ZIMO_MANUFACTURER_ID}: only the catalog's "
+        f"NMRA-standard CVs are named, because ZIMO's meanings of the rest do not hold on "
+        f"this decoder - {what}",
+        details,
+    )
+
+
 _PAGE_MISMATCH_EVENT: Final[str] = "backup.page_mismatch"
 _PAGE_MISMATCH_MESSAGE: Final[str] = (
     "--page declared a CV31:CV32 pair the decoder does not read back; the file records "
@@ -1182,6 +1318,9 @@ def _work(
         if backup_run.unexercised is not None:
             message, details = backup_run.unexercised
             outcome.warn(_SWEEP_UNEXERCISED_EVENT, message, **details)
+        withheld = None if collection is None else zimo_withheld_report(collection)
+        if withheld is not None:
+            outcome.warn(_ZIMO_WITHHELD_EVENT, withheld[0], **withheld[1])
         events.attach_to(outcome)
         outcome.link = link_info(station, settings)
         outcome.station = station_info(station)
@@ -1388,6 +1527,9 @@ def _run_ndjson(
         collection = backup_run.collection
         if collection is not None and collection.page_mismatch is not None:
             stream.event("event", name=_PAGE_MISMATCH_EVENT, details=_mismatch_details(collection))
+        withheld = None if collection is None else zimo_withheld_report(collection)
+        if withheld is not None:
+            stream.event("event", name=_ZIMO_WITHHELD_EVENT, details=withheld[1])
         require_complete(backup_run.document, plan.path)
     except KeyboardInterrupt:
         # An interrupt the collection never saw - during open or the POM

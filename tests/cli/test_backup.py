@@ -115,9 +115,11 @@ NO_EXT_CAPS = Capabilities(
     service_ext_cv=False,
 )
 
-#: The selectors and CV29 answer 0 (default page, no speed table) unless a
-#: test overrides them; every other CV answers this one byte.
+#: The selectors and CV29 answer 0 (default page, no speed table) and CV8
+#: answers ZIMO's 145 unless a test overrides them; every other CV answers
+#: this one byte.
 DEFAULT_VALUE = 42
+ZIMO = 145
 
 
 class FakeBackupStation:
@@ -139,7 +141,7 @@ class FakeBackupStation:
     ) -> None:
         self.capabilities = capabilities or SERVICE_CAPS
         self.raw_status = raw_status
-        self.read_values = {29: 0, 31: 0, 32: 0, **(read_values or {})}
+        self.read_values = {8: ZIMO, 29: 0, 31: 0, 32: 0, **(read_values or {})}
         self.read_errors = read_errors or {}
         #: Raise KeyboardInterrupt once this many BATCH reads have completed -
         #: the shape a real Ctrl-C takes mid-`cv_read_many`.
@@ -308,7 +310,7 @@ def test_backup_json_result_is_the_file_document_plus_the_path(monkeypatch, tmp_
     assert body["sweep_range"] is None
     assert body["capabilities"]["pom_read"] is False
     assert body["decoder"] == {
-        "manufacturer_id": DEFAULT_VALUE,
+        "manufacturer_id": ZIMO,
         "decoder_version": DEFAULT_VALUE,
         "decoder_type": DEFAULT_VALUE,
         "serial_bytes": [DEFAULT_VALUE] * 3,
@@ -405,7 +407,7 @@ def test_backup_human_lists_every_row_and_the_written_path(monkeypatch, tmp_path
         app, ["backup", "--address", "3", "--out", str(out), "--mode", "service"]
     )
     assert result.exit_code == 0, result.stderr
-    assert f"CV8 manufacturer_id = {DEFAULT_VALUE}" in result.stdout
+    assert f"CV8 manufacturer_id = {ZIMO}" in result.stdout
     # SERVICE_CAPS never probed service_ext_cv, so the skip reason claims no
     # absence - only that nothing was measured.
     assert (
@@ -884,7 +886,7 @@ def test_backup_an_unreadable_cv_is_a_no_response_hole_and_an_incomplete_file(
     # The decoder block records the holes as ABSENT fields, never nulls.
     assert "decoder_type" not in on_disk["decoder"]
     assert "serial_bytes" not in on_disk["decoder"]
-    assert on_disk["decoder"]["manufacturer_id"] == DEFAULT_VALUE
+    assert on_disk["decoder"]["manufacturer_id"] == ZIMO
 
 
 def test_the_incomplete_report_stops_naming_holes_but_never_stops_counting_them(
@@ -966,7 +968,7 @@ def test_backup_incomplete_human_still_prints_every_row(monkeypatch, tmp_path):
     )
     result = runner.invoke(app, ["backup", "--address", "3", "--out", str(out)])
     assert result.exit_code == DOMAIN_FAILURE_EXIT_CODE, result.stderr
-    assert f"CV8 manufacturer_id = {DEFAULT_VALUE}" in result.stdout
+    assert f"CV8 manufacturer_id = {ZIMO}" in result.stdout
     assert "CV253 serial_byte_3: no_response (no answer after 3 attempts)" in result.stdout
     assert "complete: no" in result.stdout
     assert f"written to {out}" in result.stdout
@@ -1345,8 +1347,9 @@ def test_backup_ndjson_stdout_refusal_comes_before_the_missing_address(monkeypat
 
 def test_backup_ndjson_a_mid_batch_station_failure_counts_what_was_measured(monkeypatch, tmp_path):
     # A short mid-batch aborts before any document is assembled: the summary
-    # still reports the counts as they stood - the three singletons and the
-    # over-bound skips - against the full curated `requested`.
+    # still reports the counts as they stood - the four singletons (CV31,
+    # CV32, CV29 and CV8) and the over-bound skips - against the full curated
+    # `requested`.
     _install(
         monkeypatch,
         FakeBackupStation(batch_raises=ShortCircuitError("short on the programming track")),
@@ -1360,7 +1363,7 @@ def test_backup_ndjson_a_mid_batch_station_failure_counts_what_was_measured(monk
     summary = _ndjson_lines(result.stdout)[-1]
     assert summary["type"] == "summary"
     assert summary["requested"] == len(CURATED)
-    assert summary["ok"] == 3
+    assert summary["ok"] == 4
     assert summary["skipped"] == len(OVER_BOUND)
     assert summary["complete"] is False
     assert summary["exit_code"] == exit_code_for(ShortCircuitError("x"))
@@ -1434,10 +1437,11 @@ def test_backup_reads_selectors_and_cv29_as_singletons_then_identity_then_the_re
     fake = _install(monkeypatch, FakeBackupStation())
     result = runner.invoke(app, ["backup", "--address", "3", "--out", "-", "--format", "json"])
     assert result.exit_code == 0, result.stderr
-    assert [call["cv"] for call in fake.singleton_calls] == [31, 32, 29]
-    # Two batches: the identity CVs first (design C6 step 4), then the rest
-    # ascending - and nothing already read is re-read.
-    assert [spec.cv for spec in fake.batch_calls[0]["specs"]] == [7, 8, 250, 251, 252, 253]
+    # CV8 is a singleton after CV29: the plan depends on who made the decoder.
+    assert [call["cv"] for call in fake.singleton_calls] == [31, 32, 29, 8]
+    # Two batches: the rest of the identity CVs first (design C6 step 4), then
+    # the rest ascending - and nothing already read is re-read.
+    assert [spec.cv for spec in fake.batch_calls[0]["specs"]] == [7, 250, 251, 252, 253]
     rest = [spec.cv for spec in fake.batch_calls[1]["specs"]]
     assert rest == sorted(rest)
     read_anywhere = (

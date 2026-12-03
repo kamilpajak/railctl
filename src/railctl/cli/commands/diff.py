@@ -71,7 +71,7 @@ from typing import TYPE_CHECKING, Final, NoReturn
 import typer
 
 from railctl.backup import BackupDocument, PlannedWrite, plan_restore, read_backup
-from railctl.catalog import load_catalog
+from railctl.catalog import catalog_for, is_zimo, load_catalog, zimo_specific_cvs
 from railctl.cli._errors import OutputContext, leave, report_for, run, usage_report
 from railctl.cli._meta import (
     DIFF_FILE_ARG,
@@ -356,26 +356,47 @@ def compare_offline(
     place the two forms are told apart.
     """
     page = _require_same_page(comparison, tuple(other.page), source=SOURCE_FILE)
-    return _plan(comparison, offline_live(other), offline_capabilities(other), catalog, page)
+    mine = recorded_manufacturer(comparison.document)
+    # Two files of two makes have no one meaning for a CV number to compare
+    # under, so the ZIMO names apply only when both files say ZIMO.
+    manufacturer = mine if recorded_manufacturer(other) == mine else None
+    return _plan(
+        comparison, offline_live(other), offline_capabilities(other), catalog, page, manufacturer
+    )
 
 
 def compare_online(
     comparison: _Comparison, catalog: Mapping[int, CatalogEntry], station: Station
 ) -> DiffResult:
-    """FILE against the decoder on the programming track. Reads only."""
+    """FILE against the decoder on the programming track. Reads only.
+
+    The catalog view is the FILE's manufacturer, not a live CV8: the identity
+    gate is `restore`'s and does not run here (module docstring), and the rows
+    being compared are the file's, named by the decoder the file came from.
+    """
     page = _require_same_page(
         comparison,
         tuple(_read_live(station, cv) for cv in PAGE_SELECTOR_CVS),
         source=SOURCE_DECODER,
     )
+    manufacturer = recorded_manufacturer(comparison.document)
+    view = catalog_for(catalog, manufacturer)
     wanted = live_probe_cvs(
-        comparison.document.cvs, catalog, include_sweep=comparison.invocation.include_sweep
+        comparison.document.cvs, view, include_sweep=comparison.invocation.include_sweep
     )
-    specs = [CvSpec(cv=cv, name=_name(catalog, cv)) for cv in wanted]
+    specs = [CvSpec(cv=cv, name=_name(view, cv)) for cv in wanted]
     live: dict[int, int | None] = {}
     for outcome in station.cv_read_many(specs, address=None, mode=ProgMode.SERVICE):
         live[outcome.spec.cv] = None if outcome.result is None else outcome.result.value
-    return _plan(comparison, live, station.capabilities, catalog, page)
+    return _plan(comparison, live, station.capabilities, catalog, page, manufacturer)
+
+
+def recorded_manufacturer(document: BackupDocument) -> int | None:
+    """The file's `decoder.manufacturer_id`, or `None` when the file has none -
+    a CV8 that did not answer at backup time leaves the manufacturer unknown,
+    and unknown is not "not ZIMO"; `catalog_for` treats it as neither."""
+    value = document.decoder.get("manufacturer_id")
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 def _plan(
@@ -384,21 +405,28 @@ def _plan(
     caps: Capabilities,
     catalog: Mapping[int, CatalogEntry],
     page: CvPage,
+    manufacturer: int | None,
 ) -> DiffResult:
     """The one call both forms make. `plan_restore` raises
     `AddressSetIncompleteError` (9) and `CvOutOfRangeError` (15) on its own, and
     both are answers about the FILE that hold whether or not anyone restores
     it, so this command lets them out rather than reporting a comparison it
-    could only half make."""
+    could only half make.
+
+    `catalog` is the whole catalog; the view that applies to `manufacturer`
+    is taken here, so a ZIMO-only row of a foreign or unidentified decoder is
+    reported as not compared rather than compared under ZIMO's name."""
     invocation = comparison.invocation
+    zimo = is_zimo(manufacturer)
     rows = plan_restore(
         comparison.document.cvs,
         live,
-        catalog,
+        catalog_for(catalog, manufacturer),
         caps,
         with_address=invocation.with_address,
         merge_cv29=invocation.merge_cv29,
         include_sweep=invocation.include_sweep,
+        zimo_only=frozenset() if zimo else zimo_specific_cvs(catalog),
     )
     return DiffResult(comparison=comparison, page=page, rows=tuple(rows))
 

@@ -5,13 +5,26 @@
 # a documentation bug - correct it against the sheet that came with the decoder.
 #
 # Defaults when a key is absent: min = 0, max = 255, address = false,
-# restorable = true, needs_speed_table = false.
+# restorable = true, needs_speed_table = false, nmra = false.
+#
+# `nmra = true` marks an entry whose meaning is the NMRA standard's (S-9.2.2,
+# Configuration Variables for Digital Command Control) and therefore holds on a
+# decoder of any manufacturer. Every other entry is ZIMO's meaning of that CV
+# number and is applied only to a decoder whose CV8 reads 145: on a PIKO
+# SmartDecoder XP5 (CV8 = 162) CV250-253 are configuration, not ZIMO's decoder
+# type and serial bytes (JMRI xml/decoders/piko/cv240-250_v5.1.xml and
+# cv251-256_v5.1.xml). The default is false on purpose - an entry nobody
+# classified is withheld from a foreign decoder, never presented to it.
+#
+# CV10 stays ZIMO-only although NMRA defines a CV10: the slug and description
+# here are ZIMO's (and the MS family's meaning is not the standard's at all).
 
 family = "zimo-ms-mx"
 schema = 1
 
 [[cv]]
 num = 1
+nmra = true
 slug = "primary_address"
 desc = "Short DCC address, used when CV29 bit 5 = 0"
 group = "address"
@@ -21,36 +34,42 @@ address = true
 
 [[cv]]
 num = 2
+nmra = true
 slug = "v_start"
 desc = "Starting voltage / lowest motor step"
 group = "motor"
 
 [[cv]]
 num = 3
+nmra = true
 slug = "accel_rate"
 desc = "Acceleration rate; higher = slower pickup"
 group = "motor"
 
 [[cv]]
 num = 4
+nmra = true
 slug = "decel_rate"
 desc = "Deceleration rate; higher = longer coast"
 group = "motor"
 
 [[cv]]
 num = 5
+nmra = true
 slug = "v_max"
 desc = "Maximum voltage at top speed step"
 group = "motor"
 
 [[cv]]
 num = 6
+nmra = true
 slug = "v_mid"
 desc = "Mid-point voltage of the 3-point curve"
 group = "motor"
 
 [[cv]]
 num = 7
+nmra = true
 slug = "decoder_version"
 desc = "Firmware version, read-only, never restored"
 group = "identity"
@@ -58,6 +77,7 @@ restorable = false
 
 [[cv]]
 num = 8
+nmra = true
 slug = "manufacturer_id"
 desc = "145 = ZIMO. Writing 8 factory-resets. Never restored"
 group = "identity"
@@ -65,6 +85,7 @@ restorable = false
 
 [[cv]]
 num = 9
+nmra = true
 slug = "motor_pwm_period"
 desc = "Motor drive period / EMF sampling; 0 = default"
 group = "motor"
@@ -77,6 +98,7 @@ group = "motor"
 
 [[cv]]
 num = 17
+nmra = true
 slug = "ext_address_high"
 desc = "Long address, high byte"
 group = "address"
@@ -86,6 +108,7 @@ address = true
 
 [[cv]]
 num = 18
+nmra = true
 slug = "ext_address_low"
 desc = "Long address, low byte"
 group = "address"
@@ -93,36 +116,42 @@ address = true
 
 [[cv]]
 num = 19
+nmra = true
 slug = "consist_address"
 desc = "Consist address; bit 7 = reversed in consist"
 group = "consist"
 
 [[cv]]
 num = 21
+nmra = true
 slug = "consist_fn_f1_f8"
 desc = "Which of F1..F8 follow the consist address"
 group = "consist"
 
 [[cv]]
 num = 22
+nmra = true
 slug = "consist_fn_f0"
 desc = "Which F0 directions follow the consist address"
 group = "consist"
 
 [[cv]]
 num = 27
+nmra = true
 slug = "dc_brake_config"
 desc = "Braking on DC / asymmetric DCC (ABC)"
 group = "config"
 
 [[cv]]
 num = 28
+nmra = true
 slug = "railcom_config"
 desc = "RailCom channels; POM readback needs value 3"
 group = "config"
 
 [[cv]]
 num = 29
+nmra = true
 slug = "config_flags"
 desc = "bit0 dir, bit1 28/128, bit2 analog, bit3 RailCom, bit4 speed table, bit5 long address"
 group = "config"
@@ -130,6 +159,7 @@ address = true
 
 [[cv]]
 num = 31
+nmra = true
 slug = "index_page_high"
 desc = "Indexed page selector, high. Never written"
 group = "indexing"
@@ -137,6 +167,7 @@ restorable = false
 
 [[cv]]
 num = 32
+nmra = true
 slug = "index_page_low"
 desc = "Indexed page selector, low. Never written"
 group = "indexing"
@@ -144,18 +175,21 @@ restorable = false
 
 [[cv]]
 num = 33
+nmra = true
 slug = "fn_map_f0_fwd"
 desc = "Output mapping for F0 forward"
 group = "function_map"
 
 [[cv]]
 num = 34
+nmra = true
 slug = "fn_map_f0_rev"
 desc = "Output mapping for F0 reverse"
 group = "function_map"
 
 [[range]]
 first = 35
+nmra = true
 last = 46
 index_start = 1
 slug_template = "fn_map_f{i:02d}"
@@ -196,12 +230,14 @@ group = "function_map"
 
 [[cv]]
 num = 65
+nmra = true
 slug = "kick_start"
 desc = "Extra starting kick pulse"
 group = "motor"
 
 [[range]]
 first = 67
+nmra = true
 last = 94
 index_start = 1
 slug_template = "speed_table_{i:02d}"
@@ -211,12 +247,14 @@ needs_speed_table = true
 
 [[cv]]
 num = 105
+nmra = true
 slug = "user_id_1"
 desc = "Free user identification byte 1"
 group = "identity"
 
 [[cv]]
 num = 106
+nmra = true
 slug = "user_id_2"
 desc = "Free user identification byte 2"
 group = "identity"

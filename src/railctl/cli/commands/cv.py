@@ -10,6 +10,16 @@ The three-valued rule at this layer (ADDENDUM A4): a read that got silence is
 from the list. A read the mode could not reach is `skipped` with a reason.
 Silence is not a value.
 
+`cv read` names a CV from the catalog only where the catalog's meaning holds
+on the decoder that answered. An NMRA-standard entry is named on any decoder;
+a ZIMO-specific one only when CV8 reads 145, so a read that asks for one also
+reads CV8 (once, after the batch, unless CV8 was asked for anyway). Another
+make, or a CV8 that did not answer, leaves those rows unnamed and says why in
+`cv.zimo_names_withheld`; the result carries `manufacturer_id` and `zimo`
+(`true` / `false` / `null`). `cv write` does not read CV8 yet, and still names
+and range-checks by the whole catalog: on another make a ZIMO bound can refuse
+a write it should not, and its label is ZIMO's.
+
 `cv write` is the first command whose job is to CHANGE the decoder, and every
 safety property is explicit here rather than emergent:
 
@@ -53,7 +63,15 @@ from typing import Final
 
 import typer
 
-from railctl.catalog import CatalogEntry, load_catalog
+from railctl.catalog import (
+    MANUFACTURER_CV,
+    ZIMO_MANUFACTURER_ID,
+    CatalogEntry,
+    catalog_for,
+    is_zimo,
+    load_catalog,
+    zimo_specific_cvs,
+)
 from railctl.cli._errors import ABORTED_MESSAGE, PAGE_READ_ASSUME_YES, run
 from railctl.cli._meta import (
     CV_PAGE_OPT,
@@ -113,10 +131,15 @@ from railctl.station import (
     CvSpec,
     PageSelection,
     ProgMode,
+    Station,
     resolve_mode,
 )
 
 _CV_READ_META = command_meta("cv read")
+
+#: The warning a `cv read` carries when a requested CV's catalog name is
+#: ZIMO's alone and CV8 did not say ZIMO - another make, or no answer.
+WARNING_ZIMO_NAMES_WITHHELD: Final[str] = "cv.zimo_names_withheld"
 _CV_WRITE_META = command_meta("cv write")
 
 # Read off the metadata rows, never retyped - the manifest says what a command
@@ -361,6 +384,37 @@ def _catalog_name(catalog: Mapping[int, CatalogEntry], cv: int) -> str:
     return entry.slug if entry is not None else ""
 
 
+def _manufacturer_for(
+    station: Station,
+    cvs: Sequence[int],
+    by_cv: Mapping[int, CvReadOutcome],
+    catalog: Mapping[int, CatalogEntry],
+    *,
+    address: int | None,
+    mode: ProgMode,
+) -> int | None:
+    """CV8, as far as this `cv read` needs it - `None` is unknown.
+
+    Asked only when a requested CV's catalog name is ZIMO's alone: an
+    NMRA-standard CV is named the same on every decoder, and a read that
+    names nothing ZIMO-specific costs no extra telegram. CV8 among the
+    requested CVs is used as read; otherwise it is read once more, after the
+    batch. Its silence or failure is not this command's failure - the rows
+    asked for stand - it only leaves the maker unknown, and an unknown maker
+    gets no ZIMO names (the `cv.zimo_names_withheld` warning says so).
+    """
+    asked = by_cv.get(MANUFACTURER_CV)
+    if asked is not None:
+        return None if asked.result is None else asked.result.value
+    zimo_only = zimo_specific_cvs(catalog)
+    if not any(cv in zimo_only for cv in cvs):
+        return None
+    try:
+        return station.cv_read(MANUFACTURER_CV, address=address, mode=mode).value
+    except RailctlError:
+        return None
+
+
 def _label(cv: int, name: str) -> str:
     return f"CV{cv} {name}" if name else f"CV{cv}"
 
@@ -545,6 +599,8 @@ def build_cv_read(
     mode: ProgMode,
     address: int | None,
     catalog: Mapping[int, CatalogEntry],
+    manufacturer_id: int | None = None,
+    withheld: Sequence[int] = (),
 ) -> CommandResult:
     """One row per requested CV, in request order, statuses per ADDENDUM A4.
 
@@ -552,6 +608,11 @@ def build_cv_read(
     value - a skip included, because "not read" is not "read". A batch with
     both kinds is a partial result (exit 8, `ok: false`): what completed is
     reported, what did not is named, and neither hides the other.
+
+    `catalog` is the view that applies to the decoder (`catalog_for`), and
+    `withheld` the requested CVs it left unnamed because their catalog
+    meaning is ZIMO's and CV8 did not say ZIMO. `manufacturer_id` is CV8 as
+    read in this command, `None` when it was not read or did not answer.
     """
     result = CommandResult(schema=CV_READ_SCHEMA, command="cv read")
     rows: list[dict[str, object]] = []
@@ -614,9 +675,28 @@ def build_cv_read(
         "ok": ok_count,
         "failed": failed,
         "cvs": rows,
+        # Three-valued, as CV8 was found: true = 145, false = another make,
+        # null = not read (no ZIMO-specific CV was asked for) or no answer.
+        "manufacturer_id": manufacturer_id,
+        "zimo": is_zimo(manufacturer_id),
     }
     if silent and mode is ProgMode.SERVICE:
         result.warn("cv.no_response", SILENCE_GUIDANCE, cvs=list(silent))
+    if withheld:
+        listed = ", ".join(f"CV{cv}" for cv in withheld)
+        if manufacturer_id is None:
+            why = "CV8 did not answer, so who made this decoder is unknown"
+        else:
+            why = f"CV8 reads {manufacturer_id}, not ZIMO's {ZIMO_MANUFACTURER_ID}"
+        result.warn(
+            WARNING_ZIMO_NAMES_WITHHELD,
+            f"{listed}: the catalog names {'these' if len(withheld) > 1 else 'this'} by "
+            f"ZIMO's meaning only, and {why}; shown unnamed rather than under a meaning "
+            f"that may not hold on this decoder",
+            cvs=list(withheld),
+            manufacturer_id=manufacturer_id,
+            zimo=is_zimo(manufacturer_id),
+        )
     if failed:
         result.ok = False
         result.exit_code = PARTIAL_EXIT_CODE
@@ -932,10 +1012,13 @@ def register(app: typer.Typer) -> None:
                 else:
                     resolved_address = None
                     print(PROG_TRACK_NOTICE, file=output.stderr)
+                # Named from the NMRA view: nothing has read CV8 yet, so a
+                # ZIMO-only name here would be a claim about an unknown decoder.
+                unidentified = catalog_for(catalog, None)
                 specs = [
                     CvSpec(
                         cv=cv,
-                        name=_catalog_name(catalog, cv),
+                        name=_catalog_name(unidentified, cv),
                         page=declared_page if cv in INDEXED_CV_RANGE else None,
                     )
                     for cv in cvs
@@ -970,8 +1053,17 @@ def register(app: typer.Typer) -> None:
                     # its own code and exit, not a partial result with no
                     # partial in it.
                     raise _with_guidance(outcomes[0].error, mode=resolved)
+                manufacturer_id = _manufacturer_for(
+                    station, cvs, by_cv, catalog, address=resolved_address, mode=resolved
+                )
+                view = catalog_for(catalog, manufacturer_id)
                 outcome = build_cv_read(
-                    outcomes, mode=resolved, address=resolved_address, catalog=catalog
+                    outcomes,
+                    mode=resolved,
+                    address=resolved_address,
+                    catalog=view,
+                    manufacturer_id=manufacturer_id,
+                    withheld=[cv for cv in cvs if cv in catalog and cv not in view],
                 )
                 events.attach_to(outcome)
                 outcome.link = link_info(station, settings)

@@ -18,6 +18,22 @@ the same number.
 `curated_cvs` requires CV29 - speed-table membership hangs on CV29 bit 4, and
 if CV29 cannot be read the caller aborts rather than guess, because guessing a
 capability is the exact failure this project exists to prevent.
+
+**Which entries apply depends on who made the decoder.** Most of the catalog
+is ZIMO's own meaning of a CV number, and another manufacturer gives the same
+number a different meaning: on a PIKO SmartDecoder XP5 (CV8 = 162) CV251 is
+the energy-store control, not ZIMO's first serial byte. `nmra = true` marks
+the entries whose meaning is the NMRA S-9.2.2 standard's and therefore every
+decoder's; everything else is ZIMO-specific, and that is the default, so an
+entry added without thinking about it is withheld from a foreign decoder
+rather than presented to it. `catalog_for` is the one place that turns a
+manufacturer into the entries that apply, and its input is three-valued the
+way every measured fact in this project is: 145 is ZIMO, another number is not
+ZIMO, and `None` - CV8 never read, or it did not answer - is NEITHER. An
+unknown manufacturer gets the NMRA entries only, because a ZIMO name shown for
+a decoder nobody identified is a claim nothing measured; a caller that can do
+better for an unknown decoder (a backup still reads the ZIMO CVs, unnamed)
+says so itself.
 """
 
 from __future__ import annotations
@@ -41,9 +57,14 @@ ADDRESS_CVS: Final[frozenset[int]] = frozenset({1, 17, 18, 29})
 #: CV29 bit 4 selects the 28-point speed table over the 3-point curve.
 _SPEED_TABLE_BIT: Final[int] = 0b0001_0000
 
+#: CV8, the NMRA manufacturer ID, and the value ZIMO answers with there (NMRA
+#: manufacturer list; 145 is what the reference MS450P22 reads).
+MANUFACTURER_CV: Final[int] = 8
+ZIMO_MANUFACTURER_ID: Final[int] = 145
+
 _TOP_LEVEL_KEYS: Final[frozenset[str]] = frozenset({"family", "schema", "cv", "range"})
 _ENTRY_OPTIONAL_KEYS: Final[frozenset[str]] = frozenset(
-    {"min", "max", "address", "restorable", "needs_speed_table"}
+    {"min", "max", "address", "restorable", "needs_speed_table", "nmra"}
 )
 _CV_REQUIRED_KEYS: Final[frozenset[str]] = frozenset({"num", "slug", "desc", "group"})
 _RANGE_REQUIRED_KEYS: Final[frozenset[str]] = frozenset(
@@ -54,7 +75,9 @@ _RANGE_REQUIRED_KEYS: Final[frozenset[str]] = frozenset(
 @dataclass(frozen=True, slots=True)
 class CatalogEntry:
     """One curated CV. `min`/`max` are advisory on read, enforcing on write;
-    `restorable = False` means exactly one thing: restore never writes it."""
+    `restorable = False` means exactly one thing: restore never writes it.
+    `nmra = True` says the meaning is the NMRA standard's and holds on any
+    decoder; `False`, the default, says it is ZIMO's and holds on ZIMO alone."""
 
     num: int
     slug: str
@@ -65,6 +88,35 @@ class CatalogEntry:
     address: bool = False
     restorable: bool = True
     needs_speed_table: bool = False
+    nmra: bool = False
+
+
+def is_zimo(manufacturer_id: int | None) -> bool | None:
+    """`True` for CV8 = 145, `False` for any other value read, and `None` when
+    CV8 was not read or did not answer - unknown is never folded into either."""
+    if manufacturer_id is None:
+        return None
+    return manufacturer_id == ZIMO_MANUFACTURER_ID
+
+
+def catalog_for(
+    cat: Mapping[int, CatalogEntry], manufacturer_id: int | None
+) -> dict[int, CatalogEntry]:
+    """The entries that apply to a decoder whose CV8 reads `manufacturer_id`.
+
+    The whole catalog for ZIMO; the `nmra` entries alone for another
+    manufacturer AND for an unknown one (`None`). The second half is not a
+    verdict that an unidentified decoder is foreign - see the module
+    docstring - only the refusal to name a CV by a meaning nothing confirmed.
+    """
+    if is_zimo(manufacturer_id):
+        return dict(cat)
+    return {num: entry for num, entry in cat.items() if entry.nmra}
+
+
+def zimo_specific_cvs(cat: Mapping[int, CatalogEntry]) -> frozenset[int]:
+    """The catalog CVs whose meaning is ZIMO's alone (`nmra = false`)."""
+    return frozenset(num for num, entry in cat.items() if not entry.nmra)
 
 
 def load_catalog(path: Path | None = None) -> dict[int, CatalogEntry]:
@@ -190,6 +242,7 @@ def _cv_entry(block: Mapping[str, object]) -> CatalogEntry:
         address=_bool_of(block, "address", False),
         restorable=_bool_of(block, "restorable", True),
         needs_speed_table=_bool_of(block, "needs_speed_table", False),
+        nmra=_bool_of(block, "nmra", False),
     )
 
 
@@ -219,6 +272,7 @@ def _expand_range(block: Mapping[str, object]) -> Iterator[CatalogEntry]:
             address=_bool_of(block, "address", False),
             restorable=_bool_of(block, "restorable", True),
             needs_speed_table=_bool_of(block, "needs_speed_table", False),
+            nmra=_bool_of(block, "nmra", False),
         )
 
 

@@ -96,6 +96,10 @@ REASON_LIVE_UNREAD: Final[str] = (
 REASON_NOT_IN_CATALOG: Final[str] = (
     "the curated catalog does not name this CV, and no sweep source exists yet"
 )
+REASON_ZIMO_ONLY: Final[str] = (
+    "the catalog's name and range for this CV are ZIMO's, and this decoder is not known to "
+    "be a ZIMO (CV8 is not 145), so the CV is treated as one the catalog does not name"
+)
 REASON_NEVER_RESTORED: Final[str] = (
     "the catalog marks this CV as never restored - it is read-only identity data or an "
     "index page selector, and writing it would change what the decoder claims to be"
@@ -177,8 +181,16 @@ def plan_restore(
     with_address: bool,
     merge_cv29: bool,
     include_sweep: bool,
+    zimo_only: frozenset[int] = frozenset(),
 ) -> list[PlannedWrite]:
     """The whole plan for one restore, in execution order.
+
+    `catalog` is the view that applies to THIS decoder (`catalog_for`), and
+    `zimo_only` names the CVs that view withheld because the decoder is not
+    known to be a ZIMO. Such a row is planned exactly like one no catalog
+    names - skipped unless `include_sweep`, never range-checked against
+    ZIMO's bounds - and it loses the file's name, which an older railctl wrote
+    from the ZIMO catalog whatever the decoder was.
 
     `records` are the file's rows; `live` maps a CV number to the value read
     from the decoder just now, where `None` - or an absent key - means the live
@@ -226,6 +238,7 @@ def plan_restore(
             with_address=with_address,
             merge_cv29=merge_cv29,
             include_sweep=include_sweep,
+            zimo_only=record.cv in zimo_only and record.cv not in catalog,
         )
         for record in rows.values()
     ]
@@ -304,6 +317,7 @@ def _plan_one(
     with_address: bool,
     merge_cv29: bool,
     include_sweep: bool,
+    zimo_only: bool = False,
 ) -> PlannedWrite:
     """One row's verdict.
 
@@ -316,7 +330,9 @@ def _plan_one(
     """
     num = record.cv
     stage = _stage_of(num)
-    name = record.name or (entry.slug if entry is not None else "")
+    # A withheld ZIMO row keeps no name: the file's is the ZIMO slug, and
+    # printing it would present ZIMO's meaning for a decoder that is not one.
+    name = "" if zimo_only else record.name or (entry.slug if entry is not None else "")
 
     def row(action: Action, reason: str, new_value: int | None = None) -> PlannedWrite:
         return PlannedWrite(
@@ -334,7 +350,7 @@ def _plan_one(
         # M10 has no sweep sources, so this is every uncurated CV. The branch
         # exists for M11's `--all`, which is the first thing that can put one
         # in a file.
-        return row("skip", REASON_NOT_IN_CATALOG)
+        return row("skip", REASON_ZIMO_ONLY if zimo_only else REASON_NOT_IN_CATALOG)
     if num in never_write:
         return row("skip", REASON_NEVER_RESTORED)
     if record.status is not ReadStatus.OK:
