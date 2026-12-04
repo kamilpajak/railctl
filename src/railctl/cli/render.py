@@ -76,6 +76,12 @@ def render(result: CommandResult, *, fmt: Format, stdout: TextIO, color: bool) -
 
 def _render_error_human(report: ErrorReport, *, stderr: TextIO, color: bool) -> None:
     stderr.write(_paint(f"error: {report.message}", _RED, color=color) + "\n")
+    # The same line shape a result's warnings take on stdout, so one `grep '^warning:'`
+    # finds both. After the error and before the hint: what the run already tried
+    # belongs next to what went wrong, and the advice reads better knowing it.
+    for warning in report.warnings:
+        line = f"warning: {warning.name}: {warning.message}"
+        stderr.write(_paint(line, _YELLOW, color=color) + "\n")
     if report.hint:
         stderr.write(f"hint: {report.hint}\n")
     for suggestion in report.suggestions:

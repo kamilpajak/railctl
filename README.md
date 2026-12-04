@@ -89,7 +89,8 @@ always finishes with a `summary` line - including when you interrupt it, so a co
 can tell the run ended from the same stream it was reading.
 
 Errors go to stderr as one `railctl/error/v1` object with a stable `code`, a
-`retryable` flag and a `suggestions` array of runnable argv arrays. Exit codes are
+`retryable` flag, a `suggestions` array of runnable argv arrays, and the `warnings`
+the run gathered before it failed (a retry that already ran, for one). Exit codes are
 documented per command in its `--help` and in `railctl schema`.
 
 ## Track power comes up held

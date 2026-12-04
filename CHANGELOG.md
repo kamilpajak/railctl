@@ -8,6 +8,17 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Added
 
+- **The error envelope carries `warnings`.** `railctl/error/v1` gains one optional key,
+  `warnings`: always an array, in the result envelope's `{name, message, details}` shape,
+  holding what the run gathered before it failed. Until now a failed command dropped them,
+  so a service-mode read that was retried (`service.session_retried`) and then failed was
+  published exactly like one that was never retried. The human text prints each as a
+  `warning: <name>: <message>` line on stderr under the `error:` line. `cv read`,
+  `cv write`, `backup`, `restore` and `diff` carry their station events this way, on the
+  ndjson paths too (the stream still has each as an `event` line; the stderr envelope is a
+  second channel). `service.session_retried` also got its own sentence in place of the
+  generic "the station reported ..." one.
+
 - **`cv write` takes `--page CV31:CV32`, so CV257-512 can be written at all.** Before this,
   `Programming.cv_write` demanded a page for an indexed CV and `cv write` had no way to pass
   one, so CV266 (`volume_master`) was unwritable on both tracks. The flag parses exactly as

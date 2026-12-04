@@ -8,6 +8,7 @@ would fork the mapping errors.py already owns.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import time
@@ -28,6 +29,8 @@ from railctl.cli.result import (
     CommandResult,
     ErrorReport,
     Format,
+    ResultWarning,
+    carried_warnings,
     error_code,
 )
 from railctl.errors import (
@@ -228,6 +231,10 @@ def report_for(
             else default_suggestions(exc, command=command, cv=cv)
         ),
         hint=getattr(exc, "hint", None),
+        # Whatever the command gathered before it failed (`result.carry_warnings`).
+        # Dropping them here is how a read that was retried and then failed came to
+        # be published exactly like one that was never retried.
+        warnings=carried_warnings(exc),
     )
 
 
@@ -255,6 +262,7 @@ def usage_report(exc: BaseException) -> ErrorReport:
         details=dict(details) if isinstance(details, dict) else {},
         suggestions=_argv_arrays(getattr(exc, "suggestions", None)),
         hint=getattr(exc, "hint", None),
+        warnings=carried_warnings(exc),
     )
 
 
@@ -266,7 +274,7 @@ def usage_report(exc: BaseException) -> ErrorReport:
 ABORTED_MESSAGE: Final[str] = "interrupted by the operator"
 
 
-def aborted_report(command: str) -> ErrorReport:
+def aborted_report(command: str, *, warnings: list[ResultWarning] | None = None) -> ErrorReport:
     """The report for an operator interrupt - one definition, three callers.
 
     Same reason `usage_report` above exists: `run()` builds it for a `KeyboardInterrupt`
@@ -277,8 +285,12 @@ def aborted_report(command: str) -> ErrorReport:
 
     `command` is what `default_suggestions` is keyed on; it is `"railctl"` for both of
     `main()`'s calls, because nothing there has resolved which command was meant.
+
+    `warnings` is what the interrupted run had gathered: the `KeyboardInterrupt` that
+    carried them is not the exception this reports, so `run()` hands them over.
     """
-    return report_for(AbortedError(ABORTED_MESSAGE), command=command)
+    report = report_for(AbortedError(ABORTED_MESSAGE), command=command)
+    return dataclasses.replace(report, warnings=list(warnings or []))
 
 
 def _refused_level(exc: ClickUsageError) -> list[str]:
@@ -406,6 +418,7 @@ def _internal_report(
         details={},
         suggestions=[],
         hint=None,
+        warnings=carried_warnings(exc),
     )
 
 
@@ -445,8 +458,8 @@ def run(command: str, ctx: OutputContext, work: Callable[[], CommandResult]) -> 
     start = time.monotonic()
     try:
         result = work()
-    except KeyboardInterrupt:
-        report = aborted_report(command)
+    except KeyboardInterrupt as exc:
+        report = aborted_report(command, warnings=carried_warnings(exc))
     except typer.Exit:
         # typer.Exit inherits RuntimeError, so the generic `except Exception` below would
         # otherwise catch it and replace whatever exit code it carries with 1/"internal" -

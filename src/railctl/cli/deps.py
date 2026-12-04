@@ -23,7 +23,15 @@ from railctl import errors
 from railctl.cli._errors import OutputContext
 from railctl.cli.config import DEFAULT_TARGET, VERBOSE_ENV, Config, pick
 from railctl.cli.render import want_color
-from railctl.cli.result import CommandResult, Format, LinkInfo, StationInfo, error_code
+from railctl.cli.result import (
+    CommandResult,
+    Format,
+    LinkInfo,
+    ResultWarning,
+    StationInfo,
+    carry_warnings,
+    error_code,
+)
 from railctl.station import TIMING, Station
 from railctl.xbus.address import LOCO_ADDR_MAX, LOCO_ADDR_MIN
 from railctl.xbus.replies import LocoInfo
@@ -465,13 +473,35 @@ class StationEventLog:
     def __call__(self, name: str, payload: dict[str, object]) -> None:
         self.events.append((name, dict(payload)))
 
-    def attach_to(self, outcome: CommandResult) -> None:
-        for name, payload in self.events:
-            outcome.warn(
-                name,
-                _event_message(name, payload),
-                **{key: _jsonable(value) for key, value in payload.items()},
+    def warnings(self) -> list[ResultWarning]:
+        """Every event seen so far as an envelope warning, in the order it arrived."""
+        return [
+            ResultWarning(
+                name=name,
+                message=_event_message(name, payload),
+                details={key: _jsonable(value) for key, value in payload.items()},
             )
+            for name, payload in self.events
+        ]
+
+    def attach_to(self, outcome: CommandResult) -> None:
+        outcome.warnings.extend(self.warnings())
+
+    def carry_to(self, exc: BaseException) -> None:
+        """Hand the events to an exception on its way out, so the ERROR envelope
+        publishes them (`result.carry_warnings`).
+
+        Reads `self.events` directly and is not meant to be overridden. A subclass
+        that keeps an event out of `attach_to` does so because the RESULT says the
+        same thing in its own words (`cv write`'s unverified warning); on the error
+        path there is no result, so nothing else would say it.
+        """
+        carry_warnings(exc, StationEventLog.warnings(self))
+
+
+#: The event `CvProgrammer._retry_once_for_unknown_gap` emits when it discards a
+#: first session's no-acknowledgement and runs the operation again.
+SESSION_RETRIED_EVENT: Final[str] = "service.session_retried"
 
 
 def _event_message(name: str, payload: dict[str, object]) -> str:
@@ -481,6 +511,17 @@ def _event_message(name: str, payload: dict[str, object]) -> str:
     CV31/CV32 were written and nothing read them back, so which page the
     decoder is on is UNKNOWN - not confirmed, and not refuted either."""
     generic = f"the station reported {name} during this command"
+    if name == SESSION_RETRIED_EVENT:
+        # The one event whose whole point is to say what was already tried. A
+        # failed command's envelope carries it now, and "the station reported
+        # service.session_retried" tells an operator nothing about how many
+        # attempts stand behind the failure they are reading.
+        gap = payload.get("gap_s")
+        waited = f" after waiting out the {gap} s session gap" if gap is not None else ""
+        return (
+            f"the first service-mode session of this command got no acknowledgement and "
+            f"was retried once{waited}; the outcome reported is the second attempt's"
+        )
     if name == "page.unverified":
         page = _jsonable(payload.get("page"))
         mode = _jsonable(payload.get("mode"))

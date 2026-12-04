@@ -94,6 +94,37 @@ class ResultWarning:
     details: dict[str, object] = field(default_factory=dict)
 
 
+#: The attribute a failing exception carries its warnings under, on its way from
+#: the command that gathered them to the one function that builds the report
+#: (`_errors.report_for` and its siblings). An attribute rather than a `details`
+#: key because a warning is not a fact about the failure - it is what the run
+#: had already said before it failed - and the same hand-off
+#: `_errors.PAGE_READ_ASSUME_YES` uses for the same reason.
+_CARRIED_WARNINGS: Final[str] = "railctl_warnings"
+
+
+def carry_warnings(exc: BaseException, warnings: list[ResultWarning]) -> None:
+    """Attach `warnings` to `exc`, after any it already carries.
+
+    The error envelope is built in `_errors.run()`, one frame above the command
+    body whose locals held the warnings - by the time the report exists those
+    locals are gone. Without this the envelope of a FAILED command dropped
+    everything the run had gathered, so a read that was retried and then failed
+    was published exactly like one that was never retried.
+
+    Works on any exception, not only this project's: a `ValueError` (usage) and
+    a `KeyboardInterrupt` (aborted) end in an envelope too.
+    """
+    setattr(exc, _CARRIED_WARNINGS, [*carried_warnings(exc), *warnings])
+
+
+def carried_warnings(exc: BaseException) -> list[ResultWarning]:
+    """The warnings `exc` carries, or an empty list - read with a default
+    because `_meta._class_error_row` probes classes built by `__new__`."""
+    carried = getattr(exc, _CARRIED_WARNINGS, None)
+    return list(carried) if isinstance(carried, list) else []
+
+
 @dataclass(frozen=True, slots=True)
 class LinkInfo:
     identity: str
@@ -162,6 +193,9 @@ class ErrorReport:
     details: dict[str, object] = field(default_factory=dict)
     suggestions: list[list[str]] = field(default_factory=list)
     hint: str | None = None
+    #: What the run had already said before it failed - a retry that ran, a page
+    #: nothing could read back. Same objects, same shape as a result's warnings.
+    warnings: list[ResultWarning] = field(default_factory=list)
 
     def envelope(self) -> dict[str, object]:
         """`hint` sits between `message` and `retryable`, and is `None` rather than omitted
@@ -169,6 +203,11 @@ class ErrorReport:
         because a script and a human must be able to read the same fact off the same object.
         Dropping this key here is exactly how the human rendering (which already prints
         `report.hint` in `render.py`) and the JSON rendering drift apart.
+
+        `warnings` is the last key, added to `railctl/error/v1` as an optional field: always
+        an array, empty when the run gathered none, in the result envelope's own
+        `{name, message, details}` shape. Appended rather than slotted in beside `details`
+        so every key that was there before keeps its position.
         """
         return {
             "schema": ERROR_SCHEMA,
@@ -179,4 +218,7 @@ class ErrorReport:
             "exit_code": self.exit_code,
             "details": self.details,
             "suggestions": [list(s) for s in self.suggestions],
+            "warnings": [
+                {"name": w.name, "message": w.message, "details": w.details} for w in self.warnings
+            ],
         }

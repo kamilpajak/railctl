@@ -530,6 +530,7 @@ def test_run_reports_a_value_error_as_a_usage_refusal():
         "exit_code": USAGE_EXIT_CODE,
         "details": {},
         "suggestions": [],
+        "warnings": [],
     }
 
 

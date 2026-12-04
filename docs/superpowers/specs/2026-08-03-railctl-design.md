@@ -1354,8 +1354,11 @@ Every `--format=json` command prints exactly this on stdout:
  "exit_code": 16,
  "details": {"cv": 8, "address": 3, "mode": "pom", "attempts": 3, "attempt_timeout_s": 2.0},
  "suggestions": [["railctl", "doctor"],
-                 ["railctl", "cv", "read", "8", "--mode", "service"]]}
+                 ["railctl", "cv", "read", "8", "--mode", "service"]],
+ "warnings": []}
 ```
+
+`warnings` (added to `railctl/error/v1` as an optional field) is always an array, in the result envelope's `{"name", "message", "details"}` shape: whatever the run had gathered before it failed - `service.session_retried` above all, so a read that was retried and then failed is not published like one that was never retried. The human rendering prints each as a `warning: <name>: <message>` line on stderr under the `error:` line.
 
 `code` is declared on each exception class as `code: ClassVar[str]`, and `RailctlError.__init_subclass__` refuses a subclass that does not declare its own. It is a contract string, not a rendering of the class name: renaming a class never moves it. This replaces the original rule, "the snake_case exception class name", which was implemented and then withdrawn during M6 — deriving it silently rewrote the contract on every rename, and the derivation split the project's own acronyms into `x_bus_checksum` and `port_not_xpress_net` while the same output spells them `xbus` and `xpressnet` elsewhere. `retryable` is true only for `LinkTimeout`, `StationBusyError` and `PortBusy`. **Every suggestion is an argv array, never a shell string**, so an agent can execute it without a shell. A failed POM read always suggests `["railctl","doctor"]` first, because the usual cause is RailCom off or the track unpowered.
 

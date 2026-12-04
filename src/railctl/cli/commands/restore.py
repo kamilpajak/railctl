@@ -1160,7 +1160,8 @@ def _work(settings: Settings, output: OutputContext, invocation: _Invocation) ->
         events.attach_to(outcome)
         outcome.link = link_info(station, settings)
         outcome.station = station_info(station)
-    except BaseException:
+    except BaseException as exc:
+        events.carry_to(exc)
         close_quietly(station)
         raise
     return close_after(station, outcome)
@@ -1193,10 +1194,15 @@ def _run_ndjson(settings: Settings, output: OutputContext, invocation: _Invocati
     the station opens - both usage errors, an unreadable file, an incomplete
     one - produces no stream at all, only the error envelope on stderr."""
     stream = NdjsonStream(output.stdout)
+    # The stream carries each event as its own line; this keeps them as well, for
+    # the stderr error envelope - a second channel, and a caller reading only it
+    # must not see a retried run as an unretried one.
+    seen = StationEventLog()
 
     def on_event(name: str, payload: dict[str, object]) -> None:
         if name == SUPPRESSED_EVENT:
             return
+        seen(name, payload)
         stream.event("event", name=name, details=_jsonable(dict(payload)))
 
     def on_start(state: _RestoreRun) -> None:
@@ -1240,9 +1246,11 @@ def _run_ndjson(settings: Settings, output: OutputContext, invocation: _Invocati
         exit_code = _ABORTED_EXIT_CODE
     except ValueError as exc:
         exit_code = USAGE_EXIT_CODE
+        seen.carry_to(exc)
         _write_error(usage_report(exc), output)
     except RailctlError as exc:
         exit_code = exit_code_for(exc)
+        seen.carry_to(exc)
         _write_error(report_for(exc, command="restore"), output)
     finally:
         # `state` is built before the station opens, so once a summary is

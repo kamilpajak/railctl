@@ -1340,7 +1340,8 @@ def _work(
             outcome.ok = False
             outcome.exit_code = _INCOMPLETE_EXIT_CODE
             outcome.warn(_INCOMPLETE_WARNING, message, **details)
-    except BaseException:
+    except BaseException as exc:
+        events.carry_to(exc)
         close_quietly(station)
         raise
     return close_after(station, outcome)
@@ -1464,8 +1465,13 @@ def _run_ndjson(
     the process leaves with. A refusal before the station opens produces no
     stream at all, only the error envelope on stderr."""
     stream = NdjsonStream(output.stdout)
+    # The stream carries each event as its own line; this keeps them as well, for
+    # the stderr error envelope - a second channel, and a caller reading only it
+    # must not see a retried run as an unretried one.
+    seen = StationEventLog()
 
     def on_event(name: str, payload: dict[str, object]) -> None:
+        seen(name, payload)
         stream.event("event", name=name, details=_jsonable(dict(payload)))
 
     def on_start(total: int, resolved: ProgMode) -> None:
@@ -1546,9 +1552,11 @@ def _run_ndjson(
         exit_code = _ABORTED_EXIT_CODE
     except ValueError as exc:
         exit_code = USAGE_EXIT_CODE
+        seen.carry_to(exc)
         _write_error(usage_report(exc), output)
     except RailctlError as exc:
         exit_code = exit_code_for(exc)
+        seen.carry_to(exc)
         _write_error(report_for(exc, command="backup"), output)
     finally:
         if station is not None:
