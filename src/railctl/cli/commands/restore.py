@@ -105,6 +105,7 @@ from railctl.catalog import (
     catalog_for,
     is_zimo,
     load_catalog,
+    profile_id,
     zimo_specific_cvs,
 )
 from railctl.cli._errors import OutputContext, leave, report_for, run, usage_report
@@ -235,7 +236,11 @@ RECOVERY: Final[str] = (
 WARNING_IDENTITY_DEGRADED: Final[str] = "restore.identity_degraded"
 #: `details["reason"]` on that warning: which half of the gate did not run.
 DEGRADED_NO_SERIAL: Final[str] = "no_serial_in_file"
-DEGRADED_NOT_ZIMO: Final[str] = "not_zimo"
+#: "No serial for this profile": the decoder's profile defines no serial to
+#: read (only ZIMO's does), so the gate stopped at CV8. Named for what was
+#: missing rather than for which make it was not, so a third make needs no
+#: new reason.
+DEGRADED_NO_SERIAL_FOR_PROFILE: Final[str] = "no_serial_for_profile"
 WARNING_IDENTITY_OVERRIDDEN: Final[str] = "restore.identity_overridden"
 WARNING_FILE_INCOMPLETE: Final[str] = "restore.file_incomplete"
 
@@ -965,7 +970,9 @@ def _identity_json(identity: IdentityCheck) -> dict[str, object]:
         "serial": None if identity.serial is None else list(identity.serial),
         "serial_checked": not identity.degraded,
         "serial_overridden": identity.overridden,
-        "zimo": identity.zimo,
+        # The catalog profile the gate's CV8 selected. Never null here: the
+        # gate reads CV8 or aborts.
+        "profile": profile_id(identity.manufacturer_id),
     }
 
 
@@ -1038,7 +1045,7 @@ def attach_warnings(outcome: CommandResult, state: _RestoreRun) -> None:
             f"are its settings rather than a decoder type and serial, and nothing told this "
             f"decoder apart from another of the same make",
             manufacturer_id=identity.manufacturer_id,
-            reason=DEGRADED_NOT_ZIMO,
+            reason=DEGRADED_NO_SERIAL_FOR_PROFILE,
         )
     elif identity.degraded:
         outcome.warn(

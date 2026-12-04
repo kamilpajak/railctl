@@ -15,8 +15,9 @@ on the decoder that answered. An NMRA-standard entry is named on any decoder;
 a ZIMO-specific one only when CV8 reads 145, so a read that asks for one also
 reads CV8 (once, after the batch, unless CV8 was asked for anyway). Another
 make, or a CV8 that did not answer, leaves those rows unnamed and says why in
-`cv.zimo_names_withheld`; the result carries `manufacturer_id` and `zimo`
-(`true` / `false` / `null`).
+`cv.zimo_names_withheld`; the result carries `manufacturer_id` and `profile`
+(`"zimo-ms-mx"` / `"nmra"` / `null`), the name of the catalog profile that was
+applied rather than a yes/no about one make.
 
 `cv write` applies the same rule to a ZIMO-specific CV's name AND bound. On
 the programming track it reads CV8 first (a soft read: silence is unknown,
@@ -79,6 +80,7 @@ from railctl.catalog import (
     catalog_for,
     is_zimo,
     load_catalog,
+    profile_id,
     zimo_specific_cvs,
 )
 from railctl.cli._errors import ABORTED_MESSAGE, PAGE_READ_ASSUME_YES, run
@@ -477,9 +479,11 @@ def _refuse_outside_zimo_bound(
             "value": value,
             "min": entry.min,
             "max": entry.max,
-            # Whose bound it is, three-valued like every CV8 fact here.
+            # Whose bound it is, three-valued like every CV8 fact here:
+            # "zimo-ms-mx" when CV8 said so, null when nothing did. Never
+            # "nmra" - another make is not held to this bound at all.
             "manufacturer_id": manufacturer_id,
-            "zimo": is_zimo(manufacturer_id),
+            "profile": profile_id(manufacturer_id),
         },
     )
 
@@ -509,7 +513,7 @@ def _warn_zimo_write_unnamed(
         f"CV{entry.num}: the catalog names this CV by ZIMO's meaning only, and {why}",
         cvs=[entry.num],
         manufacturer_id=manufacturer_id,
-        zimo=is_zimo(manufacturer_id),
+        profile=profile_id(manufacturer_id),
     )
 
 
@@ -773,10 +777,10 @@ def build_cv_read(
         "ok": ok_count,
         "failed": failed,
         "cvs": rows,
-        # Three-valued, as CV8 was found: true = 145, false = another make,
-        # null = not read (no ZIMO-specific CV was asked for) or no answer.
+        # Three-valued, as CV8 was found: "zimo-ms-mx" = 145, "nmra" = another
+        # make, null = not read (no ZIMO-specific CV was asked for) or no answer.
         "manufacturer_id": manufacturer_id,
-        "zimo": is_zimo(manufacturer_id),
+        "profile": profile_id(manufacturer_id),
     }
     if silent and mode is ProgMode.SERVICE:
         result.warn("cv.no_response", SILENCE_GUIDANCE, cvs=list(silent))
@@ -793,7 +797,7 @@ def build_cv_read(
             f"that may not hold on this decoder",
             cvs=list(withheld),
             manufacturer_id=manufacturer_id,
-            zimo=is_zimo(manufacturer_id),
+            profile=profile_id(manufacturer_id),
         )
     if failed:
         result.ok = False

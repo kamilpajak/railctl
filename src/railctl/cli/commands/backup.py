@@ -78,14 +78,15 @@ from railctl.backup import (
     write_backup_to,
 )
 from railctl.catalog import (
-    CATALOG_FAMILY,
     CATALOG_SCHEMA,
     MANUFACTURER_CV,
     ZIMO_MANUFACTURER_ID,
     catalog_for,
     curated_cvs,
+    family_for,
     is_zimo,
     load_catalog,
+    profile_id,
     zimo_specific_cvs,
 )
 from railctl.cli._errors import OutputContext, leave, report_for, run, usage_report
@@ -947,7 +948,10 @@ def _document(
         tool=context.tool,
         note=context.note,
         loco={"address": context.address, "kind": kind},
-        catalog={"family": CATALOG_FAMILY, "schema": CATALOG_SCHEMA},
+        # The profile that named this file's rows, as CV8 decided it for the
+        # run: ZIMO's family, "nmra" for another make, "unknown" when CV8 never
+        # answered. A record only - no reader acts on it.
+        catalog={"family": family_for(collection.manufacturer_id), "schema": CATALOG_SCHEMA},
         set_name=set_name,
         mode=collection.mode.value,
         cv_encoding=collection.encoding,
@@ -1251,7 +1255,10 @@ def zimo_withheld_report(collection: _Collection) -> tuple[str, dict[str, object
         listed += f" and {len(withheld) - INCOMPLETE_LIST_MAX} more"
     details: dict[str, object] = {
         "manufacturer_id": manufacturer,
-        "zimo": is_zimo(manufacturer),
+        # Which profile was applied, three-valued: "nmra" for a make that was
+        # measured, null when CV8 never said - never "zimo-ms-mx" here, a ZIMO
+        # has nothing withheld.
+        "profile": profile_id(manufacturer),
         "cvs": list(withheld),
     }
     if manufacturer is None:

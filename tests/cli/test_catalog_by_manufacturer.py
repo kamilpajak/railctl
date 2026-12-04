@@ -31,15 +31,18 @@ from railctl.backup.plan import (
     reason_zimo_only_unknown,
 )
 from railctl.catalog import (
+    CATALOG_FAMILY,
     ZIMO_MANUFACTURER_ID,
     catalog_for,
     curated_cvs,
+    family_for,
     is_zimo,
     load_catalog,
+    profile_id,
     zimo_specific_cvs,
 )
 from railctl.cli.commands.cv import WARNING_ZIMO_NAMES_WITHHELD
-from railctl.cli.commands.restore import DEGRADED_NOT_ZIMO, WARNING_IDENTITY_DEGRADED
+from railctl.cli.commands.restore import DEGRADED_NO_SERIAL_FOR_PROFILE, WARNING_IDENTITY_DEGRADED
 from railctl.cli.main import app
 from railctl.errors import DecoderNotRespondingError
 from tests.cli import test_backup as backup_tests
@@ -100,6 +103,24 @@ def test_is_zimo_keeps_unknown_apart_from_both_answers():
     assert is_zimo(None) is None
 
 
+def test_profile_id_names_the_profile_and_keeps_unknown_apart():
+    # The public form of `is_zimo`: a name per profile, and null for unknown.
+    assert profile_id(ZIMO_MANUFACTURER_ID) == "zimo-ms-mx"
+    assert profile_id(PIKO) == "nmra"
+    assert profile_id(None) is None
+
+
+def test_the_zimo_profile_is_the_catalog_files_own_family():
+    # A ZIMO backup's `catalog.family` must stay the string it always was.
+    assert profile_id(ZIMO_MANUFACTURER_ID) == CATALOG_FAMILY
+
+
+def test_family_for_spells_unknown_out_and_never_calls_it_nmra():
+    assert family_for(ZIMO_MANUFACTURER_ID) == "zimo-ms-mx"
+    assert family_for(PIKO) == "nmra"
+    assert family_for(None) == "unknown"
+
+
 def test_a_zimo_gets_the_whole_catalog():
     assert catalog_for(CATALOG, ZIMO_MANUFACTURER_ID) == CATALOG
 
@@ -125,7 +146,7 @@ def test_cv_read_names_a_zimo_cv_by_its_zimo_name_on_a_zimo(monkeypatch):
     assert result.exit_code == 0, result.stderr
     body = json.loads(result.stdout)["result"]
     assert body["cvs"] == [{"cv": 251, "name": "serial_byte_1", "status": "ok", "value": 251}]
-    assert (body["manufacturer_id"], body["zimo"]) == (145, True)
+    assert (body["manufacturer_id"], body["profile"]) == (145, "zimo-ms-mx")
     assert _warnings(result, WARNING_ZIMO_NAMES_WITHHELD) == []
     # CV8 was asked for once, after the batch, because CV251's name hangs on it.
     assert [call["cv"] for call in fake.singleton_calls] == [8]
@@ -136,9 +157,9 @@ def test_cv_read_shows_a_zimo_cv_unnamed_on_another_make(monkeypatch):
     assert result.exit_code == 0, result.stderr
     body = json.loads(result.stdout)["result"]
     assert body["cvs"] == [{"cv": 251, "name": "", "status": "ok", "value": 132}]
-    assert (body["manufacturer_id"], body["zimo"]) == (PIKO, False)
+    assert (body["manufacturer_id"], body["profile"]) == (PIKO, "nmra")
     (warning,) = _warnings(result, WARNING_ZIMO_NAMES_WITHHELD)
-    assert warning["details"] == {"cvs": [251], "manufacturer_id": PIKO, "zimo": False}
+    assert warning["details"] == {"cvs": [251], "manufacturer_id": PIKO, "profile": "nmra"}
     assert f"CV8 reads {PIKO}" in warning["message"]
 
 
@@ -158,9 +179,9 @@ def test_cv_read_treats_a_silent_cv8_as_unknown_not_as_another_make(monkeypatch)
     assert result.exit_code == 0, result.stderr
     body = json.loads(result.stdout)["result"]
     assert body["cvs"][0]["name"] == ""
-    assert (body["manufacturer_id"], body["zimo"]) == (None, None)
+    assert (body["manufacturer_id"], body["profile"]) == (None, None)
     (warning,) = _warnings(result, WARNING_ZIMO_NAMES_WITHHELD)
-    assert warning["details"]["zimo"] is None
+    assert warning["details"]["profile"] is None
     assert "unknown" in warning["message"]
     assert "not ZIMO" not in warning["message"]
 
@@ -171,7 +192,7 @@ def test_cv_read_of_nmra_cvs_alone_costs_no_cv8_read(monkeypatch):
     body = json.loads(result.stdout)["result"]
     assert body["cvs"][0]["name"] == "accel_rate"
     # Never read, so unknown - and nothing was withheld, so nothing to say.
-    assert (body["manufacturer_id"], body["zimo"]) == (None, None)
+    assert (body["manufacturer_id"], body["profile"]) == (None, None)
     assert fake.singleton_calls == []
     assert _warnings(result, WARNING_ZIMO_NAMES_WITHHELD) == []
 
@@ -211,7 +232,11 @@ def test_cv_write_holds_another_make_to_no_zimo_bound_and_no_zimo_name(monkeypat
     assert [call["cv"] for call in fake.singleton_calls] == [8]
     assert json.loads(result.stdout)["result"]["name"] == ""
     (warning,) = _warnings(result, WARNING_ZIMO_NAMES_WITHHELD)
-    assert warning["details"] == {"cvs": [ZIMO_ONLY_CV], "manufacturer_id": PIKO, "zimo": False}
+    assert warning["details"] == {
+        "cvs": [ZIMO_ONLY_CV],
+        "manufacturer_id": PIKO,
+        "profile": "nmra",
+    }
     assert f"CV8 reads {PIKO}" in warning["message"]
 
 
@@ -225,7 +250,7 @@ def test_cv_write_holds_a_zimo_to_zimos_bound(monkeypatch):
     assert result.exit_code != 0
     envelope = cv_tests._stderr_envelope(result)
     assert envelope["code"] == "cv_out_of_range"
-    assert (envelope["details"]["zimo"], envelope["details"]["max"]) == (True, 99)
+    assert (envelope["details"]["profile"], envelope["details"]["max"]) == ("zimo-ms-mx", 99)
     assert "on a ZIMO" in envelope["message"]
     assert _written(fake) == []
 
@@ -253,7 +278,7 @@ def test_cv_write_with_a_silent_cv8_keeps_zimos_bound_and_calls_the_maker_unknow
     assert result.exit_code != 0
     envelope = cv_tests._stderr_envelope(result)
     assert envelope["code"] == "cv_out_of_range"
-    assert envelope["details"]["zimo"] is None
+    assert envelope["details"]["profile"] is None
     assert "unknown" in envelope["message"]
     assert "not ZIMO" not in envelope["message"]
     assert _written(fake) == []
@@ -270,7 +295,7 @@ def test_cv_write_with_a_silent_cv8_writes_inside_zimos_bound_but_unnamed(monkey
     assert _written(fake) == [(ZIMO_ONLY_CV, INSIDE_ZIMO_BOUND)]
     assert json.loads(result.stdout)["result"]["name"] == ""
     (warning,) = _warnings(result, WARNING_ZIMO_NAMES_WITHHELD)
-    assert warning["details"]["zimo"] is None
+    assert warning["details"]["profile"] is None
     assert "unknown" in warning["message"]
 
 
@@ -287,7 +312,7 @@ def test_cv_write_on_the_main_track_says_the_bound_is_zimos_and_the_maker_unknow
     assert result.exit_code != 0
     envelope = cv_tests._stderr_envelope(result)
     assert envelope["code"] == "cv_out_of_range"
-    assert envelope["details"]["zimo"] is None
+    assert envelope["details"]["profile"] is None
     assert "main track" in envelope["message"] and "programming track" in envelope["hint"]
     # Refused before the station was used at all.
     assert (fake.singleton_calls, fake.write_calls, fake.status_calls) == ([], [], 0)
@@ -329,6 +354,7 @@ def test_a_zimo_backup_keeps_the_whole_catalog_and_the_serial(monkeypatch, tmp_p
     assert {"decoder_type", "serial_bytes"} <= set(document["decoder"])
     names = {row["cv"]: row["name"] for row in document["cvs"]}
     assert names[251] == "serial_byte_1"
+    assert document["catalog"] == {"family": "zimo-ms-mx", "schema": 1}
     assert _warnings(result, "backup.zimo_catalog_withheld") == []
 
 
@@ -341,8 +367,10 @@ def test_another_makes_backup_reads_and_names_only_the_nmra_cvs(monkeypatch, tmp
     assert document["decoder"] == {"manufacturer_id": PIKO, "decoder_version": PIKO_VERSION}
     assert all(CATALOG[row["cv"]].nmra for row in document["cvs"])
     assert all(row["name"] == CATALOG[row["cv"]].slug for row in document["cvs"])
+    # The file says which profile named its rows - not ZIMO's, for a PIKO.
+    assert document["catalog"] == {"family": "nmra", "schema": 1}
     (warning,) = _warnings(result, "backup.zimo_catalog_withheld")
-    assert (warning["details"]["manufacturer_id"], warning["details"]["zimo"]) == (PIKO, False)
+    assert (warning["details"]["manufacturer_id"], warning["details"]["profile"]) == (PIKO, "nmra")
     assert 251 in warning["details"]["cvs"]
 
 
@@ -361,8 +389,10 @@ def test_an_unknown_makes_backup_reads_zimos_cvs_but_names_none(monkeypatch, tmp
     assert rows[3]["name"] == "accel_rate"
     assert rows[8]["status"] == "no_response"
     assert not {"manufacturer_id", "decoder_type", "serial_bytes"} & set(document["decoder"])
+    # Never identified is its own answer in the file too - not "nmra".
+    assert document["catalog"] == {"family": "unknown", "schema": 1}
     (warning,) = _warnings(result, "backup.zimo_catalog_withheld")
-    assert warning["details"]["zimo"] is None
+    assert warning["details"]["profile"] is None
     assert "unknown" in warning["message"]
 
 
@@ -379,7 +409,7 @@ def test_another_makes_sweep_leaves_zimos_cvs_unnamed(monkeypatch, tmp_path):
     (warning,) = _warnings(result, ZIMO_WITHHELD)
     assert warning["details"] == {
         "manufacturer_id": PIKO,
-        "zimo": False,
+        "profile": "nmra",
         "cvs": sorted(cv for cv in zimo_specific_cvs(CATALOG) if cv <= bound),
     }
     assert "recorded unnamed (source sweep)" in warning["message"]
@@ -397,11 +427,18 @@ def test_an_unknown_makes_sweep_says_unknown_and_lists_what_it_read_unnamed(monk
     (warning,) = _warnings(result, ZIMO_WITHHELD)
     assert warning["details"] == {
         "manufacturer_id": None,
-        "zimo": None,
+        "profile": None,
         "cvs": sorted(cv for cv in zimo_specific_cvs(CATALOG) if cv <= bound),
     }
     assert "unknown" in warning["message"]
     assert "not ZIMO's" not in warning["message"]
+
+
+def test_another_makes_sweep_file_is_stamped_nmra_too(monkeypatch, tmp_path):
+    backup_tests._fake_clock(monkeypatch)
+    _fake, result, out = _backup(monkeypatch, tmp_path, "--all", "--yes", read_values={8: PIKO})
+    assert result.exit_code == 0, result.stderr
+    assert json.loads(out.read_text(encoding="utf-8"))["catalog"]["family"] == "nmra"
 
 
 def _ndjson_withheld(monkeypatch, tmp_path, **fake_kwargs) -> list[dict[str, object]]:
@@ -416,13 +453,13 @@ def _ndjson_withheld(monkeypatch, tmp_path, **fake_kwargs) -> list[dict[str, obj
 
 def test_an_ndjson_backup_of_another_make_streams_the_withheld_event(monkeypatch, tmp_path):
     (event,) = _ndjson_withheld(monkeypatch, tmp_path, read_values={8: PIKO, 7: PIKO_VERSION})
-    assert (event["details"]["manufacturer_id"], event["details"]["zimo"]) == (PIKO, False)
+    assert (event["details"]["manufacturer_id"], event["details"]["profile"]) == (PIKO, "nmra")
     assert 251 in event["details"]["cvs"]
 
 
 def test_an_ndjson_backup_of_an_unknown_make_streams_the_withheld_event(monkeypatch, tmp_path):
     (event,) = _ndjson_withheld(monkeypatch, tmp_path, read_errors={8: _silent(8)})
-    assert (event["details"]["manufacturer_id"], event["details"]["zimo"]) == (None, None)
+    assert (event["details"]["manufacturer_id"], event["details"]["profile"]) == (None, None)
     assert 251 in event["details"]["cvs"]
 
 
@@ -478,11 +515,15 @@ def test_another_makes_restore_is_gated_on_cv8_alone_and_says_so(monkeypatch, tm
     assert result.exit_code == 0, result.stderr
     assert not {250, 251, 252, 253} & set(fake.reads)
     identity = restore_tests.payload(result)["identity"]
-    assert identity["zimo"] is False
+    assert identity["profile"] == "nmra"
     assert identity["decoder_type"] is None
     assert identity["serial_checked"] is False
     (warning,) = _warnings(result, WARNING_IDENTITY_DEGRADED)
-    assert warning["details"] == {"manufacturer_id": PIKO, "reason": DEGRADED_NOT_ZIMO}
+    assert warning["details"] == {
+        "manufacturer_id": PIKO,
+        "reason": DEGRADED_NO_SERIAL_FOR_PROFILE,
+    }
+    assert DEGRADED_NO_SERIAL_FOR_PROFILE == "no_serial_for_profile"
 
 
 def test_an_old_file_of_another_make_is_neither_refused_nor_passed_on_its_settings(

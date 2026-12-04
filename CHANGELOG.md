@@ -51,20 +51,30 @@ All notable changes to this project are documented in this file. The format foll
 ### Changed
 
 - **JSON shapes around the decoder's maker (catalog by manufacturer).**
-  - `restore`: `identity.decoder_type` is `null` for a decoder that is not a ZIMO (it was
-    always an integer), and `identity.zimo` (`true` / `false`) is new.
-    `restore.identity_degraded` is now also emitted for a non-ZIMO decoder, and its new
-    `details.reason` says which: `"no_serial_in_file"` (the only case before) or
-    `"not_zimo"`. A caller that read the warning as "the file lacks a serial" should read
-    `reason`.
-  - `cv read`: the result has new keys `manufacturer_id` and `zimo` (`true` / `false` /
-    `null`), and a new warning `cv.zimo_names_withheld` (`details.cvs`,
-    `manufacturer_id`, `zimo`). `cv write` carries the same warning when a ZIMO-specific
-    CV was written unnamed, and its `cv_out_of_range` for a ZIMO-specific CV adds
-    `details.manufacturer_id` and `details.zimo`.
+  - The decoder's make is published as **`profile`**: the name of the catalog profile CV8
+    selected - `"zimo-ms-mx"` (CV8 = 145), `"nmra"` (any other value read: the
+    NMRA-standard entries only) or `null` (CV8 not read, or no answer). A name per
+    profile rather than a yes/no about one make, so another make is a new value and
+    never a new key. `null` is unknown and is not `"nmra"`.
+  - `restore`: `identity.profile` is new, and `identity.decoder_type` may be `null` (it
+    was always an integer). `restore.identity_degraded` has a new `details.reason`:
+    `"no_serial_in_file"` (the only case before) or `"no_serial_for_profile"` (the
+    decoder's profile defines no serial to read). A caller that read the warning as "the
+    file lacks a serial" should read `reason`.
+  - `cv read`: the result has new keys `manufacturer_id` and `profile`, and a new warning
+    `cv.zimo_names_withheld` (`details.cvs`, `manufacturer_id`, `profile`). `cv write`
+    carries the same warning when a ZIMO-specific CV was written unnamed, and its
+    `cv_out_of_range` for a ZIMO-specific CV adds `details.manufacturer_id` and
+    `details.profile`.
   - `backup`: a new warning (and ndjson `event`) `backup.zimo_catalog_withheld`, with
-    `details.manufacturer_id`, `zimo` and `cvs`. A non-ZIMO file's `decoder` block leaves
-    out `decoder_type` and `serial_bytes`.
+    `details.manufacturer_id`, `profile` and `cvs`. A non-ZIMO file's `decoder` block
+    leaves out `decoder_type` and `serial_bytes`.
+  - `backup`: **`catalog.family` in the file records the profile that named its rows** -
+    `"zimo-ms-mx"`, `"nmra"`, or `"unknown"` when CV8 did not answer. It was
+    `"zimo-ms-mx"` in every file, a PIKO's included. A ZIMO file is unchanged, the
+    format stays `railctl/backup/v1`, and no reader ever checked the value, so files
+    old and new load in every version. It is a record, never an input: `restore` and
+    `diff` take the profile from the CV8 they read.
   - `restore` / `diff`: a ZIMO-only row withheld for a non-ZIMO decoder is a `skip` with
     an empty `name`, and `--include-sweep` now also covers those rows; its help text says
     so.
