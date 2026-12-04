@@ -103,6 +103,7 @@ PUBLISHED_ERROR_CODES: dict[str, str] = {
     "CatalogError": "catalog",
     "ConfirmationRequiredError": "confirmation_required",
     "CvOutOfRangeError": "cv_out_of_range",
+    "CvReadUnconfirmedError": "cv_read_unconfirmed",
     "CvVerifyError": "cv_verify",
     "DecoderIdentityMismatchError": "decoder_identity_mismatch",
     "DecoderNoAckError": "decoder_no_ack",

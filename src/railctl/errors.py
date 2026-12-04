@@ -354,6 +354,43 @@ class CvVerifyError(ProgrammingError):
     code: ClassVar[str] = "cv_verify"
 
 
+class CvReadUnconfirmedError(ProgrammingError):
+    """A service-mode value was read but not confirmed, so no value is reported.
+
+    Raised only when read confirmation is switched on, or by a write whose
+    read-back the instrument could not settle. The first read answered; what
+    followed either disagreed with it, failed, or could not be made safely.
+    That is UNKNOWN, never a value and never a refusal: a decoder whose
+    acknowledgement pulses are intermittent can make a station produce a byte
+    the decoder does not hold, and one byte from that instrument is not a
+    fact. `details["reads"]` carries every value that was measured, `None` for
+    a read that produced none, and `details["reason"]` says which of the
+    `REASON_*` cases below it was.
+    """
+
+    code: ClassVar[str] = "cv_read_unconfirmed"
+
+
+#: `CvReadUnconfirmedError.details["reason"]` values, an open set. Declared
+#: beside the class for the same reason `REASON_VALUE_OUT_OF_RANGE` is: the
+#: raiser (`station/programming.py`) and any reader must not each spell them.
+#: The two reads answered with different values.
+REASON_READS_DISAGREED: Final[str] = "reads_disagreed"
+#: The first read answered; the confirming read raised.
+REASON_SECOND_READ_FAILED: Final[str] = "second_read_failed"
+#: The spacer read that has to separate the two reads of one CV did not answer,
+#: so a second read could have been handed the first one's stored result.
+REASON_SPACER_UNANSWERED: Final[str] = "spacer_unanswered"
+#: A batch-ending error (a short, a busy station, a dead link) stopped the
+#: session before this CV's confirming read was sent.
+REASON_BATCH_ENDED: Final[str] = "batch_ended"
+#: A write's read-back disagreed with the written value, and the confirmed
+#: re-read that followed did not agree with that read-back. The instrument
+#: disagreed with itself on this CV; whether the decoder kept the value is
+#: not established, in either direction.
+REASON_READ_BACK_DISAGREED: Final[str] = "read_back_disagreed"
+
+
 class CvOutOfRangeError(ProgrammingError):
     """The CV number is outside the bound the selected mode supports.
 

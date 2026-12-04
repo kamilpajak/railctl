@@ -744,6 +744,7 @@ CV_PROGRAMMING_ERRORS: Final[ErrorFamily] = (
     errors.StationBusyError,
     errors.DecoderNotRespondingError,
     errors.CvVerifyError,
+    errors.CvReadUnconfirmedError,
     errors.CvOutOfRangeError,
     errors.PomReadUnsupportedError,
     errors.IndexPageRequiredError,
@@ -773,6 +774,16 @@ CATALOG_ERRORS: Final[ErrorFamily] = (errors.CatalogError,)
 #: field exists. Where a path demonstrably does not exist, say so.
 _SERVICE_ONLY_EXCLUSIONS: Final[frozenset[type[errors.RailctlError]]] = frozenset(
     {errors.PomReadUnsupportedError, errors.TrackPowerError}
+)
+
+#: Reachable only where read confirmation is switched on (`cv read
+#: --confirm-reads`) or where a write's own read-back runs (`cv write`, which
+#: verifies by default). `backup` and `diff` never switch confirmation on and
+#: never write; `restore` writes with `verify=False` and verifies each stage
+#: with single reads of its own. Publishing the code there would be a branch a
+#: caller can never take - wire the command first, then drop it from this set.
+_READ_CONFIRMATION_ONLY: Final[frozenset[type[errors.RailctlError]]] = frozenset(
+    {errors.CvReadUnconfirmedError}
 )
 
 CV_READ_ERRORS: Final[ErrorFamily] = (
@@ -916,7 +927,7 @@ BACKUP_PAGE_OPT = Option(
 #: Plus the three endings that are about the FILE rather than the decoder, all
 #: three of them named in this command's `_COMMAND_EXIT_MEANINGS` row.
 BACKUP_ERRORS: Final[ErrorFamily] = (
-    *CV_READ_ERRORS,
+    *(klass for klass in CV_READ_ERRORS if klass not in _READ_CONFIRMATION_ONLY),
     errors.BackupFileError,
     errors.BackupIncompleteError,
 )
@@ -1047,7 +1058,11 @@ RESTORE_CONFIRM_OPT = Option(
 #: has no POM path at all (D1). Several restore-specific failures share the
 #: domain-failure exit code - see `_COMMAND_EXIT_MEANINGS`.
 RESTORE_ERRORS: Final[ErrorFamily] = (
-    *(klass for klass in CV_WRITE_ERRORS if klass not in _SERVICE_ONLY_EXCLUSIONS),
+    *(
+        klass
+        for klass in CV_WRITE_ERRORS
+        if klass not in _SERVICE_ONLY_EXCLUSIONS | _READ_CONFIRMATION_ONLY
+    ),
     errors.AddressSetIncompleteError,
     errors.BackupFileError,
     errors.DecoderIdentityMismatchError,
@@ -1145,7 +1160,13 @@ DIFF_ERRORS: Final[ErrorFamily] = (
     *(
         klass
         for klass in CV_READ_ERRORS
-        if klass not in {errors.CvVerifyError, *_SERVICE_ONLY_EXCLUSIONS, *CONFIRM_ERRORS}
+        if klass
+        not in {
+            errors.CvVerifyError,
+            *_SERVICE_ONLY_EXCLUSIONS,
+            *_READ_CONFIRMATION_ONLY,
+            *CONFIRM_ERRORS,
+        }
     ),
     errors.AddressSetIncompleteError,
     errors.BackupFileError,
