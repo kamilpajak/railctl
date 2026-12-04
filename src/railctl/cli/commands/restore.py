@@ -170,6 +170,7 @@ from railctl.station import (
     ProgMode,
     treats_cv144_as_lock,
 )
+from railctl.station.types import INDEXED_CV_RANGE
 
 if TYPE_CHECKING:
     from railctl.catalog import CatalogEntry
@@ -754,7 +755,31 @@ class _RestoreRun:
         rather than a bank change nobody asked for.
         """
         live = tuple(_read_identity(station, cv) for cv in PAGE_SELECTOR_CVS)
-        recorded = tuple(self.plan.document.page)
+        document = self.plan.document
+        if not document.page_known:
+            # The backup could not read CV31/CV32, so `page` in the file is a
+            # placeholder and there is no pair to compare against. Such a file
+            # holds no indexed value - the backup does not read a register it
+            # cannot name - so nothing this restore writes depends on the bank.
+            # One that does carry an indexed value was not written by backup,
+            # and is refused rather than written onto whichever page is live.
+            indexed = sorted(
+                record.cv
+                for record in document.cvs
+                if record.value is not None and record.cv in INDEXED_CV_RANGE
+            )
+            if indexed:
+                raise IndexPageRequiredError(
+                    f"the file does not record which CV31/CV32 index page it was taken on "
+                    f'("page_known": false) and yet holds values for {len(indexed)} CVs '
+                    f"above 256; which registers those were read from is unknown, so they "
+                    f"cannot be written back",
+                    hint="back the decoder up again once CV31 and CV32 both answer",
+                    details={"reason": "file_page_unknown", "cvs": indexed, "live": list(live)},
+                )
+            self.page = (live[0], live[1])
+            return
+        recorded = tuple(document.page)
         if live != recorded:
             raise IndexPageRequiredError(
                 f"the decoder sits on CV page CV31={live[0]} CV32={live[1]} and the file was "

@@ -369,6 +369,7 @@ def compare_offline(
     read off `comparison`, so the caller's `is not None` check is the only
     place the two forms are told apart.
     """
+    _require_known_page(other, comparison.other_path)
     page = _require_same_page(comparison, tuple(other.page), source=SOURCE_FILE)
     # Two files of two makes have no one meaning for a CV number to compare
     # under, so the ZIMO names apply only when both files say ZIMO.
@@ -515,6 +516,25 @@ def _name(catalog: Mapping[int, CatalogEntry], cv: int) -> str:
     return entry.slug if entry is not None else ""
 
 
+def _require_known_page(document: BackupDocument, path: object) -> None:
+    """A file whose backup could not read CV31/CV32 has no page to compare on.
+
+    Its `page` is a placeholder (`"page_known": false`), and a diff publishes
+    the page both sides are on. Reporting the placeholder as that page, or
+    quietly taking the other side's, would state a measurement nobody made -
+    so the comparison is refused, with the remedy.
+    """
+    if document.page_known:
+        return
+    raise IndexPageRequiredError(
+        f"{path} does not record which CV31/CV32 index page it was taken on "
+        f'("page_known": false - a selector did not answer during that backup), so '
+        f"there is no page to compare it on",
+        hint="back the decoder up again once CV31 and CV32 both answer, and diff that file",
+        details={"reason": "file_page_unknown", "path": str(path)},
+    )
+
+
 def _require_same_page(comparison: _Comparison, live: tuple[int, ...], *, source: str) -> CvPage:
     """Both sides must be on the CV31/CV32 index page the file was taken on.
 
@@ -523,6 +543,7 @@ def _require_same_page(comparison: _Comparison, live: tuple[int, ...], *, source
     map to different registers on different banks, and comparing them across
     that boundary would report differences that are only a change of subject.
     """
+    _require_known_page(comparison.document, comparison.path)
     recorded = tuple(comparison.document.page)
     if live != recorded:
         subject = (

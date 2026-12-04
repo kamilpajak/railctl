@@ -143,11 +143,20 @@ class BackupDocument:
     `schema` is not a field: it can only ever hold `BACKUP_SCHEMA`, and a
     field would let a caller construct a document that lies about it.
     `set_name` serializes under the key `"set"`, which shadows a builtin
-    here. `interrupted` and `caveats` are the keys outside the fixed
-    order: `interrupted` is absent from a file a run wrote to the end and
+    here. `page_known`, `interrupted` and `caveats` are the keys outside the
+    fixed order: `interrupted` is absent from a file a run wrote to the end and
     `true` in the partial file a Ctrl-C leaves behind, and `caveats` is
     absent unless the document has something to say about what its rows can
     prove.
+
+    `page_known` is absent (and `True` here) when CV31 and CV32 were both
+    read, and `false` in the file when at least one of them never answered.
+    `page` is then a PLACEHOLDER and not a measurement: the key keeps its
+    type because `railctl/backup/v1` may gain optional keys but may not
+    change the type of an existing one. Anything that would act on the pair -
+    a restore's page check, a diff - reads `page_known` first. Such a file
+    holds no value for any CV in 257..512: the backup does not read a
+    register it cannot name.
     """
 
     created_utc: str
@@ -167,6 +176,7 @@ class BackupDocument:
     cvs: tuple[CvRecord, ...]
     interrupted: bool = False
     caveats: tuple[Caveat, ...] = ()
+    page_known: bool = True
 
     @property
     def summary(self) -> dict[str, object]:

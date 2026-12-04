@@ -207,6 +207,10 @@ def write_backup(document: BackupDocument) -> str:
         "decoder": _ordered_block(document.decoder, _DECODER_KEYS),
         "summary": document.summary,
     }
+    if not document.page_known:
+        # Written only when it says something, like `interrupted`: `page` above
+        # is then a placeholder, and a reader that acts on the pair must not.
+        top["page_known"] = False
     if document.interrupted:
         top["interrupted"] = True
     if document.caveats:
@@ -257,6 +261,9 @@ def read_backup(path: Path) -> BackupDocument:
     interrupted = parsed.get("interrupted", False)
     if not isinstance(interrupted, bool):
         raise BackupFileError(f"{path}: interrupted must be a boolean, got {interrupted!r}")
+    page_known = parsed.get("page_known", True)
+    if not isinstance(page_known, bool):
+        raise BackupFileError(f"{path}: page_known must be a boolean, got {page_known!r}")
     document = BackupDocument(
         created_utc=_str_of(parsed, "created_utc", path),
         tool=_str_of(parsed, "tool", path),
@@ -279,6 +286,7 @@ def read_backup(path: Path) -> BackupDocument:
         cvs=_records_of(parsed["cvs"], path),
         interrupted=interrupted,
         caveats=_caveats_of(parsed.get("caveats", []), path),
+        page_known=page_known,
     )
     stored_summary = _object_of(parsed, "summary", path)
     for key, expected in document.summary.items():

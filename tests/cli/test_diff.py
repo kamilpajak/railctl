@@ -905,3 +905,30 @@ def test_a_station_event_becomes_an_ndjson_event_line(monkeypatch, tmp_path):
     events = [line for line in ndjson_lines(result.stdout) if line["type"] == "event"]
     assert events[0]["name"] == STALE_EVENT[0]
     assert events[0]["details"] == {"cv": 3}
+
+
+# -- a file whose backup could not read CV31/CV32 ---------------------------------
+
+
+def test_a_page_unknown_file_is_not_compared_against_the_decoder(monkeypatch, tmp_path):
+    """Its page pair is a placeholder; publishing it as the page the comparison
+    was made on would state a measurement nobody made."""
+    path = file_a(tmp_path, page_known=False)
+    install(monkeypatch, FakeDiffStation())
+    result = invoke(str(path))
+    assert result.exit_code == exit_code_for(IndexPageRequiredError("x")), result.stderr
+    report = envelope(result)
+    assert report["code"] == "index_page_required"
+    assert report["details"] == {"reason": "file_page_unknown", "path": str(path)}
+
+
+@pytest.mark.parametrize("unknown", ["left", "right"])
+def test_a_page_unknown_file_is_not_compared_offline_either(monkeypatch, tmp_path, unknown):
+    boom_open(monkeypatch)
+    left = file_a(tmp_path, page_known=unknown != "left")
+    right = file_b(tmp_path, page_known=unknown != "right")
+    result = invoke(str(left), str(right))
+    report = envelope(result)
+    assert report["code"] == "index_page_required"
+    assert report["details"]["reason"] == "file_page_unknown"
+    assert report["details"]["path"] == str(left if unknown == "left" else right)

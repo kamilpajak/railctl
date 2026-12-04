@@ -1391,3 +1391,35 @@ def test_the_programming_base_code_is_reachable_too(monkeypatch, tmp_path):
     result = invoke(path, "--yes")
     assert result.exit_code == exit_code_for(ProgrammingError("x")), result.stderr
     assert publishes(envelope(result)["code"])
+
+
+# -- a file whose backup could not read CV31/CV32 ---------------------------------
+
+
+def test_a_page_unknown_file_restores_its_plain_cvs_whatever_page_is_live(monkeypatch, tmp_path):
+    """`"page_known": false`: the pair in the file is a placeholder, so there is
+    nothing to hold the live page against - and nothing in such a file is
+    behind the index page, so nothing that is written depends on it."""
+    path = backup_file(tmp_path, page_known=False)
+    fake = install(monkeypatch, FakeRestoreStation(values={31: 145, 32: 2}))
+    result = invoke(path, "--yes")
+    assert result.exit_code == 0, result.stderr
+    assert fake.writes
+    assert all(write.cv not in INDEXED_CV_RANGE for write in fake.writes)
+
+
+def test_a_page_unknown_file_holding_an_indexed_value_is_refused(monkeypatch, tmp_path):
+    """Not a file `backup` writes. Which register that value was read from is
+    unknown, so it is not written onto whichever page happens to be live."""
+    path = backup_file(tmp_path, page_known=False, cvs=indexed_records(265))
+    fake = install(monkeypatch, on_index_page())
+    result = invoke(path, "--yes")
+    assert result.exit_code == exit_code_for(IndexPageRequiredError("x")), result.stderr
+    report = envelope(result)
+    assert report["code"] == "index_page_required"
+    assert report["details"] == {
+        "reason": "file_page_unknown",
+        "cvs": [265],
+        "live": list(INDEX_PAGE),
+    }
+    assert fake.writes == []

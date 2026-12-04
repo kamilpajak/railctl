@@ -554,3 +554,24 @@ def test_an_unanswered_selector_row_says_nothing_about_the_page(tmp_path):
         parsed["summary"]["no_response"] = 2
 
     assert read_backup(_write_mutated(tmp_path, add_silent_selector)).page == (145, 0)
+
+
+def test_a_file_that_does_not_know_its_page_round_trips_saying_so(tmp_path):
+    target = tmp_path / "page-unknown.json"
+    write_backup_to(make_document(page_known=False), target)
+    assert read_backup(target).page_known is False
+
+
+def test_a_file_written_before_page_known_existed_reads_as_known(tmp_path):
+    target = tmp_path / "old.json"
+    write_backup_to(make_document(), target)
+    assert "page_known" not in json.loads(target.read_text(encoding="utf-8"))
+    assert read_backup(target).page_known is True
+
+
+def test_a_page_known_that_is_not_a_boolean_is_rejected(tmp_path):
+    def spoil(parsed):
+        parsed["page_known"] = "no"
+
+    with pytest.raises(BackupFileError, match="page_known must be a boolean"):
+        read_backup(_write_mutated(tmp_path, spoil))

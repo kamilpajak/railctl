@@ -182,6 +182,36 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Fixed
 
+- **`backup` no longer aborts when CV31, CV32, CV29 or CV8 is not acknowledged.** These
+  four are read first, one at a time, and a `decoder_no_ack` on any of them used to end
+  the run before a file existed - on a decoder that acknowledges about half its reads,
+  most runs. Now:
+  - The read is asked again, up to 3 times in service mode, each in its own session after
+    the session gap. Every repeat is reported: warning (and ndjson `event`)
+    **`backup.singleton_retried`** with `details: {cv, attempts, answered}`; the ndjson
+    `cv` line and the human row carry the attempt count for that row.
+  - A read that never answers is a `no_response` row with no value, and the run goes on.
+    The file is incomplete (exit 9, `backup_incomplete`), as with any other hole.
+  - **The index page is unknown when CV31 or CV32 stayed silent** - not assumed to be
+    the default page. The planned CVs in 257..512 are not read (rows `skipped`, with the
+    reason), the neutral-page check is not run on half a pair, and the warning is
+    **`backup.index_page_unknown`** with `details: {cv31, cv32, not_read}`.
+  - **Backup file: new optional top-level key `"page_known": false`**, written only in
+    that case (absent means known, as in every file written before). `page` keeps its
+    type and is then a placeholder `[0, 0]`, not a measurement. `restore` skips its page
+    comparison for such a file (it holds nothing above CV256, and one that does is
+    refused with `index_page_required`, `details.reason: "file_page_unknown"`); `diff`
+    refuses such a file with the same code and reason. A railctl older than this one
+    reads the file but treats the placeholder as the page.
+  - **The speed-table choice is unknown when CV29 stayed silent**: the speed-table CVs
+    are read as well rather than left out on a guess, and the warning is
+    **`backup.cv29_unknown`** with `details: {speed_table_cvs}`.
+  - CV8 silent was already "make unknown" (`backup.vendor_catalog_withheld`); it now gets
+    the same retry first.
+  - Unchanged: `decoder_not_responding` (nothing answered at all), a refusal and a short
+    circuit on CV31/CV32/CV29 still stop the run. On the main track (POM) nothing is
+    asked twice - POM makes its own attempts - but a no-ack there is a hole too.
+
 - **ZIMO's CV meanings are applied only to a decoder whose CV8 reads 145.** The catalog is
   ZIMO's, and every command used to name, range-check and gate on it whatever the decoder
   was: on a PIKO SmartDecoder XP5 (CV8 = 162) `cv read 251` printed `serial_byte_1` for a
