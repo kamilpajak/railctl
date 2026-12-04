@@ -275,6 +275,47 @@ def test_a_silent_selector_leaves_the_page_unknown_and_the_indexed_cvs_unread(
     assert _envelope(result)["result"]["page_known"] is False
 
 
+@pytest.mark.parametrize(
+    ("silent", "answering_value"),
+    [(31, 1), (32, 16)],
+    ids=["cv31-silent-cv32-reads-1", "cv32-silent-cv31-reads-16"],
+)
+def test_the_file_of_an_unknown_page_reads_back_whatever_the_other_selector_said(
+    monkeypatch, tmp_path, silent, answering_value
+):
+    """The file this run writes must be one `restore` and `diff` can open.
+
+    The answering selector is non-zero on purpose: the placeholder pair is
+    [0, 0], and with the answering selector at 0 a reader that wrongly compared
+    the two would agree by accident. CV31 silent beside CV32 = 1 is the neutral
+    ZIMO page 0:1 - an ordinary decoder, not a corner."""
+    other = 63 - silent
+    backup_tests._install(
+        monkeypatch,
+        backup_tests.FakeBackupStation(
+            read_values={other: answering_value}, read_errors={silent: _no_ack(silent)}
+        ),
+    )
+    result, out = _run_json(tmp_path)
+    assert result.exit_code == DOMAIN_FAILURE_EXIT_CODE, result.stderr
+    document = read_backup(out)
+    assert document.page_known is False
+    rows = {record.cv: record for record in document.cvs}
+    assert rows[other].value == answering_value
+    assert rows[silent].value is None
+    # And the two commands that consume a backup file get past opening it.
+    dry_run = runner.invoke(
+        app, ["restore", str(out), "--allow-incomplete", "--dry-run", "--format", "json"]
+    )
+    assert "backup_file" not in dry_run.stderr, dry_run.stderr
+    compared = runner.invoke(app, ["diff", str(out), str(out), "--format", "json"])
+    # `diff` still declines - deliberately, and for the true reason: the file
+    # names no page to compare on. What it must not say is "malformed".
+    refusal = backup_tests._stderr_envelope(compared)
+    assert refusal["code"] == "index_page_required"
+    assert refusal["details"]["reason"] == "file_page_unknown"
+
+
 def test_an_unknown_page_is_never_checked_against_the_neutral_pages(monkeypatch, tmp_path):
     """CV31 reads a non-neutral 145 and CV32 is silent. Refusing with "the
     decoder sits on page 145:0" would state a CV32 nobody read."""

@@ -393,7 +393,17 @@ def _check_page_agrees_with_rows(document: BackupDocument, path: Path) -> None:
     where the two disagree. Only `ok` rows are compared: a selector that did
     not answer says nothing about the page. Silent on a payload with no
     selector rows, which is what a file written after they leave the curated
-    set looks like."""
+    set looks like.
+
+    Silent too on a file whose page is not known (`"page_known": false`). Its
+    `page` is a placeholder, written only so the key keeps its type, and a
+    placeholder is not a second recording of the cursor - there is nothing for
+    a selector row to agree with. Comparing anyway refused the very file a
+    backup had just written whenever the ONE selector that did answer read
+    anything but the placeholder's own 0: CV31 silent beside CV32 = 1, the
+    neutral page 0:1, was enough."""
+    if not document.page_known:
+        return
     rows = {record.cv: record for record in document.cvs}
     for cv, recorded in zip(PAGE_SELECTOR_ROWS, document.page, strict=True):
         row = rows.get(cv)
