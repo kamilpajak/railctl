@@ -1423,6 +1423,38 @@ def _error_classes(root: type[errors.RailctlError]) -> set[type[errors.RailctlEr
     return found
 
 
+#: The `details` keys of an error envelope that are part of the published contract,
+#: per `error.code`: the key, what it says, and - where the set is closed - every value
+#: it can take. A row whose code is not here publishes NO `details` key in the manifest.
+#: Absent rather than empty on purpose: an empty list would claim the error carries no
+#: details at all, and most carry some that nothing has documented yet.
+_ERROR_DETAIL_FIELDS: Final[dict[str, tuple[dict[str, object], ...]]] = {
+    errors.DecoderNoAckError.code: (
+        {
+            "name": errors.NO_ACK_SOURCE_KEY,
+            "summary": (
+                "Who said the decoder did not acknowledge. Neither value is a negative "
+                "answer - both mean the read or write produced nothing, and only a 61 82 "
+                "ever means no. Absent when the raiser recorded no source."
+            ),
+            "values": [
+                {
+                    "value": errors.NO_ACK_SOURCE_STATION,
+                    "summary": "The command station sent 61 13. A telegram was received.",
+                },
+                {
+                    "value": errors.NO_ACK_SOURCE_INFERRED,
+                    "summary": (
+                        "railctl decided it: the station kept answering 61 11 (ready, no "
+                        "result stored) until the wait gave up, and never sent 61 13."
+                    ),
+                },
+            ],
+        },
+    ),
+}
+
+
 def _class_error_row(klass: type[errors.RailctlError]) -> dict[str, object]:
     # `klass.__new__(klass)` and never `klass(...)`: several of these take required keyword
     # arguments, and nothing here needs an initialised instance - `error_code` and
@@ -1431,12 +1463,16 @@ def _class_error_row(klass: type[errors.RailctlError]) -> dict[str, object]:
     # answering exactly what the running CLI answers, including `StationError`'s inherited 9.
     probe = klass.__new__(klass)
     code = error_code(probe)
-    return {
+    row: dict[str, object] = {
         "code": code,
         "exit_code": errors.exit_code_for(probe),
         "retryable": code in RETRYABLE_CODES,
         "summary": _first_paragraph(klass.__doc__),
     }
+    fields = _ERROR_DETAIL_FIELDS.get(code)
+    if fields:
+        row["details"] = [dict(field) for field in fields]
+    return row
 
 
 def _reserved_error_row(code: str) -> dict[str, object]:

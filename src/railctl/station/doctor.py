@@ -18,6 +18,8 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Final, Literal
 
 from railctl.errors import (
+    NO_ACK_SOURCE_KEY,
+    NO_ACK_SOURCE_STATION,
     DecoderNoAckError,
     DecoderNotRespondingError,
     PomReadUnsupportedError,
@@ -26,7 +28,7 @@ from railctl.errors import (
 )
 from railctl.exit_codes import DOMAIN_FAILURE_EXIT_CODE, SUCCESS_EXIT_CODE
 from railctl.station.capabilities import Capabilities
-from railctl.station.programming import CvMatcher
+from railctl.station.programming import CvMatcher, InferredNoAck
 from railctl.station.timing import TIMING
 from railctl.station.types import (
     DECODER_TYPE_CV,
@@ -695,9 +697,16 @@ def _check_d4(station: Station, *, address: int) -> tuple[Check, bool]:
         # reaching False carry how they got there.
         station.record(pom_read_provenance="unsupported")
         return Check("D4", CHECK_TITLES["D4"], "ok", "POM read unsupported (61 82)"), False
-    except DecoderNoAckError:
+    except DecoderNoAckError as exc:
+        # Says what was on the wire: a real `61 13`, or this tool's own reading
+        # of a station that kept answering `61 11`. Unknown either way.
+        heard = (
+            "decoder answered 61 13 (no acknowledgement)"
+            if exc.details.get(NO_ACK_SOURCE_KEY) == NO_ACK_SOURCE_STATION
+            else f"no acknowledgement inferred ({_INFERRED_NO_ACK})"
+        )
         detail = (
-            "decoder answered 61 13 (no acknowledgement) on the operations track; "
+            f"{heard} on the operations track; "
             "check RailCom wiring/configuration on the decoder and re-run the doctor"
         )
         return Check("D4", CHECK_TITLES["D4"], "unknown", detail), True
@@ -722,6 +731,13 @@ def _check_d4(station: Station, *, address: int) -> tuple[Check, bool]:
     return Check("D4", CHECK_TITLES["D4"], "ok", detail), False
 
 
+#: What a check says when the no-acknowledgement was the wait loop's reading and
+#: not a telegram - so a doctor report never claims a `61 13` nobody received.
+_INFERRED_NO_ACK: Final[str] = (
+    "the station kept answering 61 11 (ready, no result stored) and never sent 61 13"
+)
+
+
 def _exchange(station: Station, telegram: bytes, *, timeout: float) -> Reply:
     """station.exchange, with the one refusal that is a real answer turned back into a value.
 
@@ -738,11 +754,12 @@ def _exchange(station: Station, telegram: bytes, *, timeout: float) -> Reply:
 
 def _service_probe(
     station: Station, telegram: bytes, cv: int, encoding: CvEncoding
-) -> CvValue | Unsupported | NoAck | None:
+) -> CvValue | Unsupported | NoAck | InferredNoAck | None:
     """One service-mode read, already inside a service-mode session the caller
-    entered. Returns the value, a definitive Unsupported/NoAck, or None for
-    'nothing conclusive' - never raises for a plain timeout, because the
-    caller (D5-D8) needs to keep going to the next check either way."""
+    entered. Returns the value, a definitive Unsupported, a NoAck (the station's
+    `61 13`) or InferredNoAck (the wait loop's own reading of repeated `61 11`),
+    or None for 'nothing conclusive' - never raises for a plain timeout, because
+    the caller (D5-D8) needs to keep going to the next check either way."""
     reply = _exchange(station, telegram, timeout=TIMING.li_ack_programming)
     if isinstance(reply, Unsupported):
         return reply
@@ -765,7 +782,7 @@ def _service_probe(
         ready_means_done=False,
         context="service",
     )
-    if isinstance(outcome, (CvValue, NoAck)):
+    if isinstance(outcome, (CvValue, NoAck, InferredNoAck)):
         return outcome
     return None  # a stray reply or TimedOut: inconclusive, not a capability verdict
 
@@ -787,6 +804,9 @@ def _check_d5(station: Station) -> Check:
     if isinstance(outcome, NoAck):
         detail = "decoder answered 61 13 on the programming track"
         return Check("D5", CHECK_TITLES["D5"], "unknown", detail)
+    if isinstance(outcome, InferredNoAck):
+        detail = f"no acknowledgement inferred on the programming track: {_INFERRED_NO_ACK}"
+        return Check("D5", CHECK_TITLES["D5"], "unknown", detail)
     return Check("D5", CHECK_TITLES["D5"], "unknown", "no result within the service-mode budget")
 
 
@@ -807,6 +827,9 @@ def _check_d6(station: Station) -> Check:
         return Check("D6", CHECK_TITLES["D6"], "ok", detail)
     if isinstance(outcome, NoAck):
         return Check("D6", CHECK_TITLES["D6"], "unknown", "decoder answered 61 13")
+    if isinstance(outcome, InferredNoAck):
+        detail = f"no acknowledgement inferred: {_INFERRED_NO_ACK}"
+        return Check("D6", CHECK_TITLES["D6"], "unknown", detail)
     return Check("D6", CHECK_TITLES["D6"], "unknown", "no result within the service-mode budget")
 
 

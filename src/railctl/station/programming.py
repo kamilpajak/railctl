@@ -14,6 +14,8 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Final, Literal, TypeVar
 
 from railctl.errors import (
+    NO_ACK_SOURCE_INFERRED,
+    NO_ACK_SOURCE_STATION,
     AbortedError,
     CvOutOfRangeError,
     CvVerifyError,
@@ -95,6 +97,7 @@ __all__ = [
     "UNEXERCISED_BANDS",
     "CvMatcher",
     "CvProgrammer",
+    "InferredNoAck",
     "PageKey",
     "ResultChannelSeen",
     "TimedOut",
@@ -125,7 +128,26 @@ class TimedOut:
     saw_no_ack: bool
 
 
-WaitOutcome = Reply | TimedOut
+@dataclass(frozen=True, slots=True)
+class InferredNoAck:
+    """`await_result`'s OWN verdict that the decoder did not acknowledge.
+
+    Not a telegram. The station answered `61 11` - "ready", with no result
+    stored - `ready_streak` times in a row, and the loop stops there and reads
+    it as a missing acknowledgement. It used to return `NoAck()` for this, the
+    parsed form of a real `61 13`, so every caller above reported "the station
+    answered 61 13" for an exchange in which the station never sent one. A
+    separate type is what lets `details.no_ack_source` tell the two apart
+    (`errors.NO_ACK_SOURCE_*`).
+
+    Like `NoAck` and `TimedOut` it is "unknown", never a negative answer: no
+    capability may be written `False` from it.
+    """
+
+    ready_streak: int
+
+
+WaitOutcome = Reply | TimedOut | InferredNoAck
 ResultChannelSeen = Literal["broadcast", "poll"]
 
 _T = TypeVar("_T")
@@ -615,9 +637,10 @@ class CvProgrammer:
             hint = no_ack_hint(answered_in_session=self._session_answered)
             if isinstance(outcome, NoAck):
                 raise DecoderNoAckError(
-                    f"CV{cv} service-mode write: decoder did not acknowledge",
+                    f"CV{cv} service-mode write: decoder did not acknowledge (61 13)",
                     hint=hint,
                     cv=cv,
+                    source=NO_ACK_SOURCE_STATION,
                 )
             if isinstance(outcome, (ShortCircuit, TrackShortCircuit)):
                 raise ShortCircuitError(
@@ -627,10 +650,12 @@ class CvProgrammer:
                 raise StationBusyError(f"station busy while writing CV{cv}", cv=cv)
             if isinstance(outcome, TimedOut):
                 if outcome.saw_no_ack:
+                    # `saw_no_ack` is set only for a parsed `61 13` reply.
                     raise DecoderNoAckError(
-                        f"CV{cv} service-mode write: decoder did not acknowledge",
+                        f"CV{cv} service-mode write: decoder did not acknowledge (61 13)",
                         hint=hint,
                         cv=cv,
+                        source=NO_ACK_SOURCE_STATION,
                     )
                 raise DecoderNotRespondingError(
                     f"no confirmation arrived for the CV{cv} service-mode write "
@@ -1239,6 +1264,20 @@ class CvProgrammer:
                 f"CV{cv}: no acknowledgement from the decoder (61 13)",
                 hint=hint,
                 cv=cv,
+                source=NO_ACK_SOURCE_STATION,
+            )
+        if isinstance(outcome, InferredNoAck):
+            # No `61 13` was received in this exchange, so the message must not
+            # say one was. What happened is spelled out instead: the count, and
+            # the reply it was a count of.
+            raise DecoderNoAckError(
+                f"CV{cv}: no acknowledgement inferred - the station answered 61 11 "
+                f"(ready, no result stored) {outcome.ready_streak} times in a row and "
+                f"never sent 61 13",
+                hint=hint,
+                cv=cv,
+                details={"ready_streak": outcome.ready_streak},
+                source=NO_ACK_SOURCE_INFERRED,
             )
         if isinstance(outcome, ShortCircuit):
             raise ShortCircuitError(f"short circuit on the programming track reading CV{cv}", cv=cv)
@@ -1249,10 +1288,12 @@ class CvProgrammer:
             )
         if isinstance(outcome, TimedOut):
             if outcome.saw_no_ack:
+                # `saw_no_ack` is set only for a parsed `61 13` reply.
                 raise DecoderNoAckError(
                     f"CV{cv}: no acknowledgement from the decoder (61 13)",
                     hint=hint,
                     cv=cv,
+                    source=NO_ACK_SOURCE_STATION,
                 )
             raise DecoderNotRespondingError(
                 f"no result arrived for CV{cv} within {self._station.timing.service_result} s",
@@ -1832,7 +1873,7 @@ class CvProgrammer:
         ready_streak = 0
         saw_no_ack = False
 
-        def settle(reply: Reply, *, channel: ResultChannelSeen) -> Reply | None:
+        def settle(reply: Reply, *, channel: ResultChannelSeen) -> Reply | InferredNoAck | None:
             nonlocal ready_streak, saw_no_ack
             outcome = self._consider(reply, matcher, context=context, channel=channel)
             if outcome is None:
@@ -1845,8 +1886,11 @@ class CvProgrammer:
                     return outcome
                 ready_streak += 1
                 if ready_streak >= timing.service_ready_limit:
-                    saw_no_ack = True
-                    return NoAck()
+                    # This loop's own conclusion, not a telegram: it gets its own
+                    # type so no caller can report it as a `61 13` the station
+                    # sent. `saw_no_ack` stays False for the same reason - it
+                    # records a parsed `61 13`, and there was none.
+                    return InferredNoAck(ready_streak=ready_streak)
                 return None
             return outcome
 
@@ -1964,7 +2008,10 @@ class CvProgrammer:
         self.ensure_page(resolved, ProgMode.POM, cv, page)
 
         timing = self._station.timing
-        saw_no_ack = False
+        # Which kind of no-acknowledgement the attempts saw, if any. A real
+        # `61 13` outranks an inferred one: it is the stronger statement (a
+        # telegram was received), so once any attempt saw it the error may say so.
+        no_ack_source: str | None = None
         for attempt in range(1, timing.pom_read_attempts + 1):
             self._drain_stale(matcher)
             telegram = cmd_pom_read_byte(resolved, cv, threshold=self._station.threshold)
@@ -2043,7 +2090,9 @@ class CvProgrammer:
                     },
                 )
             if isinstance(outcome, NoAck) or (isinstance(outcome, TimedOut) and outcome.saw_no_ack):
-                saw_no_ack = True
+                no_ack_source = NO_ACK_SOURCE_STATION
+            elif isinstance(outcome, InferredNoAck) and no_ack_source is None:
+                no_ack_source = NO_ACK_SOURCE_INFERRED
             if attempt < timing.pom_read_attempts:
                 self._station.pause(timing.pom_retry_delay)
         # These are the two failure paths that ran out the clock rather than
@@ -2058,11 +2107,18 @@ class CvProgrammer:
             "attempts": timing.pom_read_attempts,
             "attempt_timeout_s": timing.pom_result,
         }
-        if saw_no_ack:
+        if no_ack_source is not None:
+            said = (
+                "the station answered 61 13"
+                if no_ack_source == NO_ACK_SOURCE_STATION
+                else "inferred: the station kept answering 61 11 with no result and never "
+                "sent 61 13"
+            )
             raise DecoderNoAckError(
-                f"the decoder did not acknowledge the POM read of CV{cv}",
+                f"the decoder did not acknowledge the POM read of CV{cv} ({said})",
                 cv=cv,
                 details=failure_details,
+                source=no_ack_source,
             )
         raise DecoderNotRespondingError(
             f"CV{cv} produced no result over POM after {timing.pom_read_attempts} "

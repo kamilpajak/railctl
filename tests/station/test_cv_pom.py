@@ -20,7 +20,13 @@ from railctl.errors import (
     TrackPowerError,
 )
 from railctl.station.capabilities import Capabilities
-from railctl.station.programming import CvMatcher, CvProgrammer, TimedOut, resolve_mode
+from railctl.station.programming import (
+    CvMatcher,
+    CvProgrammer,
+    InferredNoAck,
+    TimedOut,
+    resolve_mode,
+)
 from railctl.station.timing import TIMING
 from railctl.station.types import ProgMode
 from railctl.xbus.codec import encode
@@ -345,7 +351,9 @@ def test_every_inner_exchange_is_clamped_to_the_remaining_attempt_budget(bench):
     assert elapsed == pytest.approx(2.0, abs=0.2)
 
 
-def test_ready_streak_at_the_limit_ends_the_wait_as_no_ack(bench):
+def test_ready_streak_at_the_limit_ends_the_wait_as_an_inferred_no_ack(bench):
+    """Not `NoAck`: that is the parsed form of a `61 13`, and none was sent here.
+    See tests/station/test_no_ack_provenance.py."""
     matcher = CvMatcher(CvEncoding.POM_ZERO_BASED, 8, zero_based=False)
     ready_bytes = encode(0x61, 0x11)
     for _ in range(TIMING.service_ready_limit):
@@ -360,7 +368,8 @@ def test_ready_streak_at_the_limit_ends_the_wait_as_no_ack(bench):
         ready_means_done=False,
         context="service",
     )
-    assert isinstance(outcome, NoAck)
+    assert isinstance(outcome, InferredNoAck)
+    assert not isinstance(outcome, NoAck)
 
 
 def test_ready_means_done_ends_the_wait_on_the_first_ready(bench):

@@ -8,6 +8,17 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Added
 
+- **`decoder_no_ack` says who said it: `details.no_ack_source`.** `"station"` when the
+  command station sent `61 13`; `"inferred"` when railctl decided it, because the station
+  kept answering `61 11` (ready, no result stored) until the wait gave up and never sent
+  `61 13`. Both used to publish one message, "no acknowledgement from the decoder (61 13)",
+  including when no `61 13` had been on the wire. The code string is unchanged, and neither
+  value is a negative answer: both stay `no_response` in a backup and `unknown` in the
+  doctor, whose D4-D6 text no longer says the decoder "answered 61 13" for the inferred
+  kind. The inferred error also carries `details.ready_streak`. `railctl schema` lists the
+  field and both values on the `decoder_no_ack` row, under a new optional `details` key
+  that only rows with a documented field carry.
+
 - **The error envelope carries `warnings`.** `railctl/error/v1` gains one optional key,
   `warnings`: always an array, in the result envelope's `{name, message, details}` shape,
   holding what the run gathered before it failed. Until now a failed command dropped them,

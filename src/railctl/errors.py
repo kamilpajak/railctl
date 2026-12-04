@@ -324,10 +324,63 @@ class ProgrammingError(StationError):
         self.cv = cv
 
 
+#: `DecoderNoAckError.details["no_ack_source"]`: WHO said the decoder did not
+#: acknowledge. Two different events share the class and the code, and until
+#: this key existed they shared one message too - "no acknowledgement from the
+#: decoder (61 13)" - including when no `61 13` had been on the wire at all.
+#:
+#: `station`  - the command station sent `61 13`. A telegram was received.
+#: `inferred` - railctl decided it. The station kept answering `61 11` ("ready",
+#:              with no result stored) until `Timing.service_ready_limit` ran
+#:              out, and the wait loop reads that as a missing acknowledgement.
+#:              No `61 13` was received; this is a conclusion drawn from a count.
+#:
+#: Neither is a negative answer about a capability. Only a `61 82` may produce
+#: `false` anywhere in this project, and both of these stay "unknown" - a
+#: `no_response` row, a doctor check left at `null`. The key separates two kinds
+#: of not-knowing; it does not promote either of them.
+#:
+#: Declared here, beside the class, for the same reason the `CONDITION_*`
+#: strings are: `station/programming.py` writes them and `cli/_meta.py`
+#: publishes them in `railctl schema`, and two spellings would be two contracts.
+NO_ACK_SOURCE_KEY: Final[str] = "no_ack_source"
+NO_ACK_SOURCE_STATION: Final[str] = "station"
+NO_ACK_SOURCE_INFERRED: Final[str] = "inferred"
+NO_ACK_SOURCES: Final[tuple[str, ...]] = (NO_ACK_SOURCE_STATION, NO_ACK_SOURCE_INFERRED)
+
+
 class DecoderNoAckError(ProgrammingError):
-    """The station reported 61 13: no acknowledgement from the decoder."""
+    """No acknowledgement from the decoder: the station reported 61 13, or railctl
+    inferred it from a station that kept answering 61 11 (ready, no result) -
+    details.no_ack_source says which, station or inferred.
+
+    `source` is how a raiser states that. It is optional in the signature only
+    because tests and the manifest builder construct this class bare; every raise
+    in the package passes it, which
+    `tests/station/test_no_ack_provenance.py::test_every_raise_site_in_the_package_states_its_source`
+    checks by reading the source. An error built without one carries no
+    `no_ack_source` key at all - absent, never defaulted, because a default here
+    would be this class guessing which of the two happened.
+    """
 
     code: ClassVar[str] = "decoder_no_ack"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        hint: str | None = None,
+        cv: int | None = None,
+        details: dict[str, object] | None = None,
+        source: str | None = None,
+    ) -> None:
+        super().__init__(message, hint=hint, cv=cv, details=details)
+        if source is not None:
+            if source not in NO_ACK_SOURCES:
+                raise ValueError(
+                    f"{NO_ACK_SOURCE_KEY} must be one of {NO_ACK_SOURCES}, got {source!r}"
+                )
+            self.details = {**self.details, NO_ACK_SOURCE_KEY: source}
 
 
 class ShortCircuitError(ProgrammingError):
