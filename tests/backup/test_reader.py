@@ -79,6 +79,17 @@ def test_non_ascending_row_order_is_tolerated_and_kept(tmp_path):
     assert [record.cv for record in document.cvs] == [397, 253, 1]
 
 
+@pytest.mark.parametrize("family", ["zimo-ms-mx", "nmra", "unknown", "piko-xp5"])
+def test_any_catalog_family_loads_and_is_kept_as_written(tmp_path, family: str):
+    # `catalog.family` is a record of which profile named the rows, never an
+    # input: the reader validates no value in the block, so a file stamped by a
+    # newer railctl loads in this one, and an old "zimo-ms-mx" file of any
+    # decoder still loads.
+    target = tmp_path / "backup.json"
+    write_backup_to(make_document(catalog={"family": family, "schema": 1}), target)
+    assert read_backup(target).catalog == {"family": family, "schema": 1}
+
+
 def test_an_unknown_top_level_key_is_tolerated(tmp_path):
     # Within a major version optional fields may be added; a reader that
     # rejected them would break on every forward-compatible v1 addition.

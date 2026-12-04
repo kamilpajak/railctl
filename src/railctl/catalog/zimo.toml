@@ -18,6 +18,19 @@
 #
 # CV10 stays ZIMO-only although NMRA defines a CV10: the slug and description
 # here are ZIMO's (and the MS family's meaning is not the standard's at all).
+# CV65 is ZIMO-only for the same reason: S-9.2.2 calls it "Kick Start", ZIMO
+# keeps the firmware sub-version there, and one entry cannot say both.
+#
+# The flag certifies the whole entry, not only the number: the slug, the
+# description and min/max of an `nmra = true` entry are applied to every make,
+# so each says what S-9.2.2 (and RCN-225, its RailCommunity counterpart) says
+# and nothing one manufacturer adds to it; where the two word a CV differently
+# (CV8's reset, CV28's bits) the entry's comment names the one it follows.
+# Audited 2026-12-04; the entries that were reworded then carry a comment
+# saying what ZIMO adds, and that remark lives in the comment precisely so that
+# no other make is shown it. tests/cli/test_catalog_by_manufacturer.py pins the
+# description and the bounds of every `nmra = true` entry, and fails if a
+# maker's name or a ZIMO model family returns to one of them.
 
 family = "zimo-ms-mx"
 schema = 1
@@ -67,27 +80,42 @@ slug = "v_mid"
 desc = "Mid-point voltage of the 3-point curve"
 group = "motor"
 
+# S-9.2.2 calls CV7 "Manufacturer Version No." and leaves its encoding to the
+# maker, so it is not "the firmware version" on every decoder. ZIMO: the
+# firmware's main version, with the sub-version in CV65 (MS manual p.30). PIKO
+# SmartDecoder XP 5.1: the SECOND digit of the firmware version, so CV7 = 21 is
+# firmware 1.21 (docs/vendor-references.md, PIKO firmware release notes).
 [[cv]]
 num = 7
 nmra = true
 slug = "decoder_version"
-desc = "Firmware version, read-only, never restored"
+desc = "Manufacturer's version number; what it encodes is the manufacturer's choice. Read-only, never restored"
 group = "identity"
 restorable = false
 
+# S-9.2.2: CV8 is the NMRA-assigned manufacturer ID, implemented read-only; it
+# says nothing about what a write does. The reset is RCN-225's alone: a write
+# to CV8 MAY be used to reset the decoder, and 8 is the value it names - so a
+# decoder that follows S-9.2.2 only need not do it, and the description says
+# "may". ZIMO: reads 145, and writing 8 is its hard reset (MS manual p.30). The
+# value that means ZIMO is `ZIMO_MANUFACTURER_ID` in the loader, not prose here.
 [[cv]]
 num = 8
 nmra = true
 slug = "manufacturer_id"
-desc = "145 = ZIMO. Writing 8 factory-resets. Never restored"
+desc = "NMRA manufacturer ID, read-only. Per RCN-225 a write of 8 may reset the decoder to its factory values. Never restored"
 group = "identity"
 restorable = false
 
+# S-9.2.2: CV9 is "Total PWM Period" and recommends a mantissa/exponent formula
+# for it; RCN-225 names no encoding. Makers differ, so the description names
+# none: ZIMO packs the motor drive frequency and the EMF sampling rate and time
+# into it, and 0 is not a universal default (MS manual p.34).
 [[cv]]
 num = 9
 nmra = true
 slug = "motor_pwm_period"
-desc = "Motor drive period / EMF sampling; 0 = default"
+desc = "Total PWM period of the motor drive"
 group = "motor"
 
 [[cv]]
@@ -132,7 +160,7 @@ group = "consist"
 num = 22
 nmra = true
 slug = "consist_fn_f0"
-desc = "Which F0 directions follow the consist address"
+desc = "Which of F0 forward, F0 reverse and F9..F12 follow the consist address"
 group = "consist"
 
 [[cv]]
@@ -142,11 +170,16 @@ slug = "dc_brake_config"
 desc = "Braking on DC / asymmetric DCC (ABC)"
 group = "config"
 
+# RCN-217 / RCN-225: bit 0 enables channel 1, bit 1 channel 2. S-9.2.2 (2012)
+# words the same bits differently (unsolicited and broadcast transmission) and
+# is not what the description follows. A POM read is answered in channel 2, so
+# bit 1 is what it needs. "Value 3" (both channels) is ZIMO's recommended
+# setting, not a requirement of the standard.
 [[cv]]
 num = 28
 nmra = true
 slug = "railcom_config"
-desc = "RailCom channels; POM readback needs value 3"
+desc = "RailCom configuration: bit 0 = channel 1 (address broadcast), bit 1 = channel 2 (data, which a POM read is answered in)"
 group = "config"
 
 [[cv]]
@@ -228,12 +261,18 @@ slug = "fn_map_mode"
 desc = "ZIMO extended function-mapping selector"
 group = "function_map"
 
+# Not `nmra = true`, and not "kick start": S-9.2.2 gives CV65 that name, but on
+# a ZIMO it is the firmware sub-version (MS manual p.30), measured on the
+# reference decoder as CV7 = 5, CV65 = 15 for firmware 5.15
+# (docs/probe-results.md). Read-only there, so a restore never writes it - an
+# old sub-version written back after a firmware update would fail its own
+# read-back. Another make is shown no name for CV65 rather than ZIMO's.
 [[cv]]
 num = 65
-nmra = true
-slug = "kick_start"
-desc = "Extra starting kick pulse"
-group = "motor"
+slug = "decoder_subversion"
+desc = "Firmware sub-version (the main version is CV7). Read-only, never restored"
+group = "identity"
+restorable = false
 
 [[range]]
 first = 67

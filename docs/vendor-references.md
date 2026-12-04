@@ -27,3 +27,43 @@ What the catalog was verified against, with pages:
 | CV9, CV56, CV147-149 regulation semantics | 34 |
 | CV125-132 effect codes carry lighting, smoke (72/80) and uncoupler effects | 47 |
 | Smoke system: CV133, CV137-139, CV351/352/355, CV353 | 47-49 |
+
+## PIKO SmartDecoder XP 5.1 Sound - short manual for the 52388 SM41
+
+- URL: https://www.piko-shop.de/is.php?id=49003
+- Document: 52388-90-7001_2025
+- Retrieved: 2026-12-04 (read online)
+- SHA256: not recorded - no copy has been saved; record it with the first local copy
+- Pages: not recorded. Covers the decoder in the PIKO 52388 SM41 on this bench by name.
+- Local copy: none yet
+
+## PIKO decoder firmware release notes
+
+- URL: https://www.piko-shop.de/en/seite/decoder-firmware-122.html
+- Retrieved: 2026-12-04 (a web page, not a file: it changes with every release, so there is
+  no hash to hold it to - the release it was read at is 1.21.0, dated 2026-07-29)
+- Local copy: none
+
+## PIKO SmartDecoder XP 5.1 Sound - detailed manual
+
+- URL: https://www.piko-shop.de/is.php?id=31761
+- Retrieved: 2026-12-04 (read online)
+- SHA256: not recorded - no copy has been saved; record it with the first local copy
+- Pages: not recorded
+- Local copy: none yet
+
+Nothing in the catalog rests on the three PIKO documents: there is no PIKO overlay, and
+the NMRA-standard entries a PIKO is shown were checked against the standard, not against
+PIKO. They are recorded because they are the source a PIKO overlay must be built from if
+one is built (docs/superpowers/specs/2026-12-04-multi-manufacturer-decoders.md, "Amended
+2026-12-04") - these and not JMRI's definitions, which stop one firmware short of the
+decoder on the bench. What was read in them, none of it yet measured here except where
+the last column says so:
+
+| claim | document | bench |
+| --- | --- | --- |
+| CV7 holds the second digit of the firmware version: CV7 = 21 is firmware 1.21 | release notes | CV7 read 21 |
+| Factory values CV3 = 200, CV4 = 80 | short manual | read 150 / 150, once each - unconfirmed, re-read needed |
+| CV251 is documented for the G-scale decoders only and is absent from the H0 CV table | detailed manual | not measured |
+| CV53 soft-start ramp; CV156 key that switches the accel/brake delay off; CV157 shunting-gear key | short manual | not measured |
+| Firmware 1.21 added a decoder lock through CV15/CV16 | release notes | not measured, and never to be written |

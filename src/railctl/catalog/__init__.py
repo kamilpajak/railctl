@@ -22,7 +22,8 @@ capability is the exact failure this project exists to prevent.
 **Which entries apply depends on who made the decoder.** Most of the catalog
 is ZIMO's own meaning of a CV number, and another manufacturer gives the same
 number a different meaning: on a PIKO SmartDecoder XP5 (CV8 = 162) CV251 is
-the energy-store control, not ZIMO's first serial byte. `nmra = true` marks
+not ZIMO's first serial byte (what it is there is not established - JMRI lists
+an energy-store control, PIKO's H0 manual leaves it out). `nmra = true` marks
 the entries whose meaning is the NMRA S-9.2.2 standard's and therefore every
 decoder's; everything else is ZIMO-specific, and that is the default, so an
 entry added without thinking about it is withheld from a foreign decoder
@@ -49,6 +50,15 @@ from railctl.errors import CatalogError
 
 CATALOG_FAMILY: Final[str] = "zimo-ms-mx"
 CATALOG_SCHEMA: Final[int] = 1
+
+#: The profiles a decoder can be given, by name (see `profile_id`). ZIMO's is
+#: the catalog file's own family, so a ZIMO backup's `catalog.family` is the
+#: string it always was; `"nmra"` is the `nmra = true` subset applied to any
+#: other make. `FAMILY_UNKNOWN` is what a backup file records when CV8 never
+#: said which of the two it was - not a profile, the absence of one.
+PROFILE_ZIMO: Final[str] = CATALOG_FAMILY
+PROFILE_NMRA: Final[str] = "nmra"
+FAMILY_UNKNOWN: Final[str] = "unknown"
 
 #: The CVs that decide which locomotive answers at which address. `address =
 #: true` in zimo.toml marks exactly these, and a test pins the two together.
@@ -97,6 +107,35 @@ def is_zimo(manufacturer_id: int | None) -> bool | None:
     if manufacturer_id is None:
         return None
     return manufacturer_id == ZIMO_MANUFACTURER_ID
+
+
+def profile_id(manufacturer_id: int | None) -> str | None:
+    """The name of the profile `catalog_for` applies to a decoder whose CV8
+    reads `manufacturer_id`: `"zimo-ms-mx"` for 145, `"nmra"` for any other
+    value read, and `None` when CV8 was not read or did not answer.
+
+    Three outcomes, the same three as `is_zimo`, and this is the form the
+    public JSON carries (`"profile"`): a name per profile rather than a
+    yes/no about one make, so a third make is a new value and not a new key.
+    `None` is unknown and is never folded into `"nmra"` - "another make" was
+    measured, "never identified" was not.
+    """
+    zimo = is_zimo(manufacturer_id)
+    if zimo is None:
+        return None
+    return PROFILE_ZIMO if zimo else PROFILE_NMRA
+
+
+def family_for(manufacturer_id: int | None) -> str:
+    """What a backup file records as `catalog.family`: the profile that named
+    its rows, or `"unknown"` when CV8 never said which that was.
+
+    A string in all three cases because the file's `catalog` block has always
+    held one there; `"unknown"` is its spelling of `profile_id`'s `None`. A
+    record of what happened, never an input: `restore` and `diff` derive the
+    profile from the CV8 they read, not from this.
+    """
+    return profile_id(manufacturer_id) or FAMILY_UNKNOWN
 
 
 def catalog_for(

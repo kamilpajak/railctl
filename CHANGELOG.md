@@ -51,23 +51,60 @@ All notable changes to this project are documented in this file. The format foll
 ### Changed
 
 - **JSON shapes around the decoder's maker (catalog by manufacturer).**
-  - `restore`: `identity.decoder_type` is `null` for a decoder that is not a ZIMO (it was
-    always an integer), and `identity.zimo` (`true` / `false`) is new.
-    `restore.identity_degraded` is now also emitted for a non-ZIMO decoder, and its new
-    `details.reason` says which: `"no_serial_in_file"` (the only case before) or
-    `"not_zimo"`. A caller that read the warning as "the file lacks a serial" should read
-    `reason`.
-  - `cv read`: the result has new keys `manufacturer_id` and `zimo` (`true` / `false` /
-    `null`), and a new warning `cv.zimo_names_withheld` (`details.cvs`,
-    `manufacturer_id`, `zimo`). `cv write` carries the same warning when a ZIMO-specific
-    CV was written unnamed, and its `cv_out_of_range` for a ZIMO-specific CV adds
-    `details.manufacturer_id` and `details.zimo`.
-  - `backup`: a new warning (and ndjson `event`) `backup.zimo_catalog_withheld`, with
-    `details.manufacturer_id`, `zimo` and `cvs`. A non-ZIMO file's `decoder` block leaves
-    out `decoder_type` and `serial_bytes`.
-  - `restore` / `diff`: a ZIMO-only row withheld for a non-ZIMO decoder is a `skip` with
-    an empty `name`, and `--include-sweep` now also covers those rows; its help text says
-    so.
+  - The decoder's make is published as **`profile`**: the name of the catalog profile CV8
+    selected - `"zimo-ms-mx"` (CV8 = 145), `"nmra"` (any other value read: the
+    NMRA-standard entries only) or `null` (CV8 not read, or no answer). A name per
+    profile rather than a yes/no about one make, so another make is a new value and
+    never a new key. `null` is unknown and is not `"nmra"`.
+  - `restore`: `identity.profile` is new, and `identity.decoder_type` may be `null` (it
+    was always an integer). `restore.identity_degraded` has a new `details.reason`:
+    `"no_serial_in_file"` (the only case before) or `"no_serial_for_profile"` (the
+    decoder's profile defines no serial to read). A caller that read the warning as "the
+    file lacks a serial" should read `reason`.
+  - `cv read`: the result has new keys `manufacturer_id` and `profile`, and a new warning
+    `cv.vendor_names_withheld` (`details.cvs`, `manufacturer_id`, `profile`). `cv write`
+    carries the same warning when a ZIMO-specific CV was written unnamed, and its
+    `cv_out_of_range` for a ZIMO-specific CV adds `details.manufacturer_id` and
+    `details.profile`.
+  - `backup`: a new warning (and ndjson `event`) `backup.vendor_catalog_withheld`, with
+    `details.manufacturer_id`, `profile` and `cvs`. A non-ZIMO file's `decoder` block
+    leaves out `decoder_type` and `serial_bytes`.
+  - `backup`: **`catalog.family` in the file records the profile that named its rows** -
+    `"zimo-ms-mx"`, `"nmra"`, or `"unknown"` when CV8 did not answer. It was
+    `"zimo-ms-mx"` in every file, a PIKO's included. A ZIMO file is unchanged, the
+    format stays `railctl/backup/v1`, and no reader ever checked the value, so files
+    old and new load in every version. It is a record, never an input: `restore` and
+    `diff` take the profile from the CV8 they read.
+  - `diff`: a ZIMO-only row withheld for a non-ZIMO decoder is a `skip` with an empty
+    `name`, and `--include-sweep` now also covers those rows; its help text says so.
+
+- **`restore` refuses a decoder that is not a ZIMO.** When live CV8 equals the file's
+  and is not 145, the run stops before anything is planned or written with
+  `decoder_identity_mismatch`, `details.reason: "identity_unverifiable"` (plus
+  `manufacturer_id` and `profile`), exit 9 like every other gate refusal; `--dry-run` is
+  refused the same way and no flag overrides it. CV250-253 are a type and a serial on a
+  ZIMO only, so on any other make CV8 is all the gate can check, and CV8 tells a make
+  apart, not a locomotive. Such a restore used to be gated on a ZIMO serial read out of
+  the other make's settings. `backup` and `diff` work on these decoders as before, and a
+  ZIMO restore is unchanged. The refusal stays until the gate can check a serial-less
+  decoder's address against the file's
+  (docs/superpowers/specs/2026-12-04-multi-manufacturer-decoders.md, Decision B); until
+  then `identity.profile` is always `"zimo-ms-mx"` and the `"no_serial_for_profile"`
+  reason is not emitted.
+
+- **CV65 is ZIMO's firmware sub-version, not a kick start, and is never restored.** The
+  catalog named it `kick_start` and let `restore` write it. On a ZIMO it is the read-only
+  sub-version (MS manual p.30; the reference decoder reads CV7 = 5, CV65 = 15 for
+  firmware 5.15), so a file taken before a firmware update planned a write the decoder
+  would not keep. It is now `decoder_subversion`, in the `identity` group, skipped by
+  `restore` like CV7, and ZIMO-only: another make's CV65 is shown unnamed.
+
+- **The catalog entries every make is shown say the standard's meaning only.** CV7 is the
+  manufacturer's version number in the manufacturer's encoding, CV8's reset by writing 8
+  is what RCN-225 allows a decoder to do (S-9.2.2 says read-only and no more), CV9 is the
+  PWM period with no encoding claimed, CV22 covers F0 and F9-F12, and CV28's bits are
+  RCN-217's two channels. `cv write 144`'s question and the silent-programming-track
+  guidance no longer state ZIMO's meaning or ZIMO's CV8 value as the decoder's own.
 
 - **An indexed CV written without `--page` is refused before the station opens**, still as
   `index_page_required`, now with a hint that names `--page` and a runnable example, and
@@ -105,10 +142,10 @@ All notable changes to this project are documented in this file. The format foll
 
 - **ZIMO's CV meanings are applied only to a decoder whose CV8 reads 145.** The catalog is
   ZIMO's, and every command used to name, range-check and gate on it whatever the decoder
-  was: on a PIKO SmartDecoder XP5 (CV8 = 162) `cv read 251` printed `serial_byte_1` for the
-  energy-store control, and `restore` gated on CV250-253 as a type and serial when they are
+  was: on a PIKO SmartDecoder XP5 (CV8 = 162) `cv read 251` printed `serial_byte_1` for a
+  CV that is no serial byte there, and `restore` gated on CV250-253 as a type and serial when they are
   that decoder's settings. Catalog entries whose meaning is the NMRA standard's (CV1-9,
-  17-19, 21, 22, 27-29, 31-46, 65, 67-94, 105, 106) apply to every decoder; the rest only
+  17-19, 21, 22, 27-29, 31-46, 67-94, 105, 106) apply to every decoder; the rest only
   to a ZIMO. CV8 is three-valued throughout: 145 is ZIMO, another value is another make,
   and a CV8 that was not read or did not answer is unknown - never reported as either.
   - `cv read` reads CV8 once more when a requested CV is ZIMO-specific (not when only NMRA
@@ -122,10 +159,10 @@ All notable changes to this project are documented in this file. The format foll
   - `backup` reads CV8 before the plan. Another make's backup reads and names the NMRA
     CVs only. An unknown make's curated backup still reads ZIMO's CVs, but records them
     unnamed (`cv0251`, `source: "sweep"`) instead of as named `catalog` rows.
-  - `restore` gates a non-ZIMO decoder on CV8 alone and plans with the NMRA entries only,
-    so an older non-ZIMO file's ZIMO-named rows (CV56, CV250-253, ...) are skipped unless
-    `--include-sweep`, where they used to be written - and are no longer refused or passed
-    on that file's `decoder_type` and `serial_bytes`.
+  - `restore` no longer reads a non-ZIMO decoder's CV250-253 as a type and a serial, so
+    it is neither refused nor passed on an older file's `decoder_type` and `serial_bytes`,
+    and that file's ZIMO-named rows (CV56, CV250-253, ...) are no longer written. Such a
+    decoder is refused outright instead - see "Changed".
   - `diff` withholds ZIMO-only rows unless both sides read 145, and the online form now
     reads live CV8 for that (one more service read), so a ZIMO file compared against
     another make's decoder no longer compares that decoder's CVs under ZIMO's meanings.

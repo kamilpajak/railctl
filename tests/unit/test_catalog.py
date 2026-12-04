@@ -35,7 +35,7 @@ CATALOG = load_catalog()
 SLUG_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 
 SPEED_TABLE_CVS = frozenset(range(67, 95))
-NEVER_RESTORED_CVS = frozenset({7, 8, 31, 32, 250, 251, 252, 253})
+NEVER_RESTORED_CVS = frozenset({7, 8, 31, 32, 65, 250, 251, 252, 253})
 GROUPS = frozenset(
     {
         "address",

@@ -15,8 +15,9 @@ on the decoder that answered. An NMRA-standard entry is named on any decoder;
 a ZIMO-specific one only when CV8 reads 145, so a read that asks for one also
 reads CV8 (once, after the batch, unless CV8 was asked for anyway). Another
 make, or a CV8 that did not answer, leaves those rows unnamed and says why in
-`cv.zimo_names_withheld`; the result carries `manufacturer_id` and `zimo`
-(`true` / `false` / `null`).
+`cv.vendor_names_withheld`; the result carries `manufacturer_id` and `profile`
+(`"zimo-ms-mx"` / `"nmra"` / `null`), the name of the catalog profile that was
+applied rather than a yes/no about one make.
 
 `cv write` applies the same rule to a ZIMO-specific CV's name AND bound. On
 the programming track it reads CV8 first (a soft read: silence is unknown,
@@ -79,6 +80,7 @@ from railctl.catalog import (
     catalog_for,
     is_zimo,
     load_catalog,
+    profile_id,
     zimo_specific_cvs,
 )
 from railctl.cli._errors import ABORTED_MESSAGE, PAGE_READ_ASSUME_YES, run
@@ -148,7 +150,7 @@ _CV_READ_META = command_meta("cv read")
 
 #: The warning a `cv read` carries when a requested CV's catalog name is
 #: ZIMO's alone and CV8 did not say ZIMO - another make, or no answer.
-WARNING_ZIMO_NAMES_WITHHELD: Final[str] = "cv.zimo_names_withheld"
+WARNING_VENDOR_NAMES_WITHHELD: Final[str] = "cv.vendor_names_withheld"
 _CV_WRITE_META = command_meta("cv write")
 
 # Read off the metadata rows, never retyped - the manifest says what a command
@@ -222,9 +224,14 @@ _CONFIRM_REASONS: Final[dict[int, str]] = {
     17: "the high byte of the extended address pair",
     18: "the low byte of the extended address pair",
     29: "the configuration register - address mode, direction and RailCom hang on its bits",
-    31: "a ZIMO index-page selector - later indexed CV reads and writes land where it points",
-    32: "a ZIMO index-page selector - later indexed CV reads and writes land where it points",
-    144: "the ZIMO MX programming lock (a confirmation-jingle setting on MS decoders)",
+    31: "an index-page selector - later indexed CV reads and writes land where it points",
+    32: "an index-page selector - later indexed CV reads and writes land where it points",
+    # Asked before CV8 is read, of whatever decoder is there - so it says whose
+    # meaning this is instead of stating ZIMO's as the decoder's.
+    144: (
+        "on a ZIMO the MX programming lock (a confirmation-jingle setting on MS decoders), "
+        "and on another make whatever that maker assigns it"
+    ),
 }
 
 #: Printed once, on stderr, by every programming-track command (design L2).
@@ -240,7 +247,8 @@ SILENCE_GUIDANCE: Final[str] = (
     "an empty or badly contacted programming track is far more likely than a decoder "
     "that is not answering - check the locomotive is standing on the programming track "
     "and its wheels make contact, and only then suspect the decoder; `railctl cv read 8` "
-    "is the placement test, because a ZIMO decoder answers 145"
+    "is the placement test, because every decoder answers it with its manufacturer ID "
+    "(145 on a ZIMO)"
 )
 
 STATUS_OK: Final[str] = "ok"
@@ -410,7 +418,7 @@ def _manufacturer_for(
     requested CVs is used as read; otherwise it is read once more, after the
     batch. Its silence or failure is not this command's failure - the rows
     asked for stand - it only leaves the maker unknown, and an unknown maker
-    gets no ZIMO names (the `cv.zimo_names_withheld` warning says so).
+    gets no ZIMO names (the `cv.vendor_names_withheld` warning says so).
     """
     asked = by_cv.get(MANUFACTURER_CV)
     if asked is not None:
@@ -477,9 +485,11 @@ def _refuse_outside_zimo_bound(
             "value": value,
             "min": entry.min,
             "max": entry.max,
-            # Whose bound it is, three-valued like every CV8 fact here.
+            # Whose bound it is, three-valued like every CV8 fact here:
+            # "zimo-ms-mx" when CV8 said so, null when nothing did. Never
+            # "nmra" - another make is not held to this bound at all.
             "manufacturer_id": manufacturer_id,
-            "zimo": is_zimo(manufacturer_id),
+            "profile": profile_id(manufacturer_id),
         },
     )
 
@@ -487,7 +497,7 @@ def _refuse_outside_zimo_bound(
 def _warn_zimo_write_unnamed(
     outcome: CommandResult, entry: CatalogEntry, *, manufacturer_id: int | None, main: bool
 ) -> None:
-    """The `cv.zimo_names_withheld` a written ZIMO-specific CV carries when
+    """The `cv.vendor_names_withheld` a written ZIMO-specific CV carries when
     CV8 did not say ZIMO: no name, and which of the two cases it was."""
     if manufacturer_id is not None:
         why = (
@@ -505,11 +515,11 @@ def _warn_zimo_write_unnamed(
             f"ZIMO's {entry.min}..{entry.max} bound was applied and its name was not"
         )
     outcome.warn(
-        WARNING_ZIMO_NAMES_WITHHELD,
+        WARNING_VENDOR_NAMES_WITHHELD,
         f"CV{entry.num}: the catalog names this CV by ZIMO's meaning only, and {why}",
         cvs=[entry.num],
         manufacturer_id=manufacturer_id,
-        zimo=is_zimo(manufacturer_id),
+        profile=profile_id(manufacturer_id),
     )
 
 
@@ -773,10 +783,10 @@ def build_cv_read(
         "ok": ok_count,
         "failed": failed,
         "cvs": rows,
-        # Three-valued, as CV8 was found: true = 145, false = another make,
-        # null = not read (no ZIMO-specific CV was asked for) or no answer.
+        # Three-valued, as CV8 was found: "zimo-ms-mx" = 145, "nmra" = another
+        # make, null = not read (no ZIMO-specific CV was asked for) or no answer.
         "manufacturer_id": manufacturer_id,
-        "zimo": is_zimo(manufacturer_id),
+        "profile": profile_id(manufacturer_id),
     }
     if silent and mode is ProgMode.SERVICE:
         result.warn("cv.no_response", SILENCE_GUIDANCE, cvs=list(silent))
@@ -787,13 +797,13 @@ def build_cv_read(
         else:
             why = f"CV8 reads {manufacturer_id}, not ZIMO's {ZIMO_MANUFACTURER_ID}"
         result.warn(
-            WARNING_ZIMO_NAMES_WITHHELD,
+            WARNING_VENDOR_NAMES_WITHHELD,
             f"{listed}: the catalog names {'these' if len(withheld) > 1 else 'this'} by "
             f"ZIMO's meaning only, and {why}; shown unnamed rather than under a meaning "
             f"that may not hold on this decoder",
             cvs=list(withheld),
             manufacturer_id=manufacturer_id,
-            zimo=is_zimo(manufacturer_id),
+            profile=profile_id(manufacturer_id),
         )
     if failed:
         result.ok = False

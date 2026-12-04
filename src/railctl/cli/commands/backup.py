@@ -78,14 +78,15 @@ from railctl.backup import (
     write_backup_to,
 )
 from railctl.catalog import (
-    CATALOG_FAMILY,
     CATALOG_SCHEMA,
     MANUFACTURER_CV,
     ZIMO_MANUFACTURER_ID,
     catalog_for,
     curated_cvs,
+    family_for,
     is_zimo,
     load_catalog,
+    profile_id,
     zimo_specific_cvs,
 )
 from railctl.cli._errors import OutputContext, leave, report_for, run, usage_report
@@ -901,7 +902,7 @@ def _decoder_block(records: Mapping[int, CvRecord]) -> dict[str, object]:
 
     `decoder_type` and `serial_bytes` are ZIMO's meanings of CV250-253 and are
     written only for a decoder whose CV8 read 145. Another maker's CV250-253
-    are settings (a PIKO XP5's CV251 is its energy store), and a file that
+    are that maker's own settings, not a type and a serial, and a file that
     called them a type and a serial would hand `restore` an identity gate over
     configuration bytes; an unknown maker's are not known to be either. Both
     stay absent then - the reader already accepts that, it is a v1 file."""
@@ -947,7 +948,10 @@ def _document(
         tool=context.tool,
         note=context.note,
         loco={"address": context.address, "kind": kind},
-        catalog={"family": CATALOG_FAMILY, "schema": CATALOG_SCHEMA},
+        # The profile that named this file's rows, as CV8 decided it for the
+        # run: ZIMO's family, "nmra" for another make, "unknown" when CV8 never
+        # answered. A record only - no reader acts on it.
+        catalog={"family": family_for(collection.manufacturer_id), "schema": CATALOG_SCHEMA},
         set_name=set_name,
         mode=collection.mode.value,
         cv_encoding=collection.encoding,
@@ -1231,7 +1235,7 @@ def _mismatch_details(collection: _Collection) -> dict[str, object]:
 
 #: Said when the run's decoder is not known to be a ZIMO, so some of the
 #: catalog was not applied - one name on both channels, like the page mismatch.
-_ZIMO_WITHHELD_EVENT: Final[str] = "backup.zimo_catalog_withheld"
+_VENDOR_WITHHELD_EVENT: Final[str] = "backup.vendor_catalog_withheld"
 
 
 def zimo_withheld_report(collection: _Collection) -> tuple[str, dict[str, object]] | None:
@@ -1251,7 +1255,10 @@ def zimo_withheld_report(collection: _Collection) -> tuple[str, dict[str, object
         listed += f" and {len(withheld) - INCOMPLETE_LIST_MAX} more"
     details: dict[str, object] = {
         "manufacturer_id": manufacturer,
-        "zimo": is_zimo(manufacturer),
+        # Which profile was applied, three-valued: "nmra" for a make that was
+        # measured, null when CV8 never said - never "zimo-ms-mx" here, a ZIMO
+        # has nothing withheld.
+        "profile": profile_id(manufacturer),
         "cvs": list(withheld),
     }
     if manufacturer is None:
@@ -1320,7 +1327,7 @@ def _work(
             outcome.warn(_SWEEP_UNEXERCISED_EVENT, message, **details)
         withheld = None if collection is None else zimo_withheld_report(collection)
         if withheld is not None:
-            outcome.warn(_ZIMO_WITHHELD_EVENT, withheld[0], **withheld[1])
+            outcome.warn(_VENDOR_WITHHELD_EVENT, withheld[0], **withheld[1])
         events.attach_to(outcome)
         outcome.link = link_info(station, settings)
         outcome.station = station_info(station)
@@ -1529,7 +1536,7 @@ def _run_ndjson(
             stream.event("event", name=_PAGE_MISMATCH_EVENT, details=_mismatch_details(collection))
         withheld = None if collection is None else zimo_withheld_report(collection)
         if withheld is not None:
-            stream.event("event", name=_ZIMO_WITHHELD_EVENT, details=withheld[1])
+            stream.event("event", name=_VENDOR_WITHHELD_EVENT, details=withheld[1])
         require_complete(backup_run.document, plan.path)
     except KeyboardInterrupt:
         # An interrupt the collection never saw - during open or the POM

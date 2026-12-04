@@ -1009,9 +1009,8 @@ RESTORE_MERGE_CV29_OPT = Option(
 RESTORE_INCLUDE_SWEEP_OPT = Option(
     name="--include-sweep",
     help=(
-        "also write rows no catalog entry that applies to this decoder names: --all sweep "
-        "rows, and the ZIMO-specific rows (CV250-253 among them) when the decoder is not a "
-        "ZIMO"
+        "also write rows no catalog entry names: --all sweep rows; a decoder that is not "
+        "a ZIMO is refused with or without it"
     ),
     type="boolean",
     default=False,
@@ -1529,7 +1528,10 @@ _COMMAND_EXIT_MEANINGS: Final[dict[str, dict[int, str]]] = {
             "index_page_required (the decoder sits on a different CV31/CV32 index page than "
             "the file was taken on, and a restore refuses rather than moving the bank); "
             "decoder_identity_mismatch (the decoder on the programming track is not the one "
-            "the file came from); restore_file_incomplete (the file has holes and "
+            "the file came from - or, details.reason identity_unverifiable, it is not a ZIMO "
+            "and so has no serial to tell it from another decoder of its make: a restore "
+            "onto it is refused, dry run included, with no override, while backup and diff "
+            "still work); restore_file_incomplete (the file has holes and "
             "--allow-incomplete was not given); programming_locked (live CV144 is not 0 on a "
             "decoder family that locks on it); address_set_incomplete (--with-address with "
             "CV1/CV17/CV18/CV29 not all ok in the file); or backup_file (the file is "
