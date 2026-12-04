@@ -238,8 +238,11 @@ PagePhase = Literal["pre_read", "select", "restore"]
 #: `not_sent` = the selection failed first, so its telegram never went out;
 #: `failed` = it was sent and raised (`error` names the code; the CV's value is
 #: then whatever that error says about it); `written` = it succeeded, with its
-#: own `verified` (`true` or `null`, never `false`). An open set.
-WriteState = Literal["not_sent", "failed", "written"]
+#: own `verified` (`true` or `null`, never `false`); `unknown` = it was sent,
+#: the station echoed it, and the read-back could not be settled
+#: (`cv_read_unconfirmed`) - whether the decoder kept the value is established
+#: in neither direction, so it is neither `failed` nor `written`. An open set.
+WriteState = Literal["not_sent", "failed", "written", "unknown"]
 
 
 def _tag_page_phase(exc: RailctlError, phase: PagePhase) -> None:
@@ -1566,8 +1569,10 @@ class CvProgrammer:
           the fact the caller must be told first. Unlike `cv_read_many`, whose
           outcomes are lost with it, the restore error carries
           `details["write"]` (`WriteState`): whether the indexed CV was never
-          sent, failed, or was written - so "written, page lost" and "nothing
-          written, page lost" stay distinguishable in the envelope.
+          sent, failed, was written, or was sent with a read-back that could
+          not be settled (`unknown`) - so "written, page lost" and "nothing
+          written, page lost" stay distinguishable in the envelope, and
+          neither is claimed when it was not measured.
 
         Where `cv_read_many` reports a successful restore by saying nothing,
         this returns it as `CvResult.page_restore`, and a write that failed
@@ -1602,6 +1607,14 @@ class CvProgrammer:
             written = self.service_write(cv, value, verify=verify, page=page)
         except BaseException as exc:
             code = exc.code if isinstance(exc, RailctlError) else AbortedError.code
+            if state == "failed" and isinstance(exc, CvReadUnconfirmedError):
+                # Out of `service_write` this error means the station echoed
+                # the write and the read-backs then disagreed with each other,
+                # or could not be completed. That is not a write that failed:
+                # the decoder may hold the new value. Before read confirmation
+                # existed every error reaching here was a real failure or a
+                # real mismatch; this one is neither.
+                state = "unknown"
             restored = self._restore_page(
                 found, write={"cv": cv, "value": value, "state": state, "error": code}
             )

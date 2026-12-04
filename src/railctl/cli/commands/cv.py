@@ -599,6 +599,13 @@ def _write_fact(write: object, *, cv: int) -> str:
         return f"CV{cv} = {value} was written but not confirmed by read-back, and "
     if state == "failed":
         return f"writing CV{cv} = {value} failed first ({write.get('error')}), and then "
+    if state == "unknown":
+        # Sent and echoed by the station, read-back unsettled: saying "failed"
+        # here would report a measured no that nobody measured.
+        return (
+            f"CV{cv} = {value} was sent, but its read-back could not be settled "
+            f"({write.get('error')}), so whether the decoder kept it is unknown, and then "
+        )
     if state == "not_sent":
         return f"CV{cv} was not written (selecting the page failed first), and then "
     return ""

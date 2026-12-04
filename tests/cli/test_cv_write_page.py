@@ -715,6 +715,34 @@ def test_a_failed_restore_says_what_happened_to_the_indexed_cv_first(write, expe
     assert "confirmed by read-back, but" not in error.hint
 
 
+def test_a_failed_restore_after_an_unsettled_read_back_never_says_the_write_failed():
+    """`cv_read_unconfirmed` out of the write means the station echoed it and
+    the read-backs disagreed with each other: unknown, in either direction.
+    "failed first" would tell the operator the old value is still there."""
+    error = _noted(
+        DecoderNotRespondingError(
+            "silent",
+            cv=31,
+            details={
+                "page_phase": "restore",
+                "write": {
+                    "cv": 266,
+                    "value": 35,
+                    "state": "unknown",
+                    "error": "cv_read_unconfirmed",
+                },
+            },
+        ),
+        track="prog",
+    )
+    assert error.hint.startswith(
+        "CV266 = 35 was sent, but its read-back could not be settled (cv_read_unconfirmed), "
+        "so whether the decoder kept it is unknown, and then putting CV31/CV32 back"
+    ), error.hint
+    assert "failed first" not in error.hint
+    assert "was written" not in error.hint
+
+
 def test_a_page_step_failing_on_cv31_suggests_a_read_of_it_without_page():
     """A page step fails against CV31 or CV32, which no page indexes: the read
     suggested for it carries no `--page`, which `page_not_applicable` refuses."""

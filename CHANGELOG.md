@@ -33,8 +33,10 @@ All notable changes to this project are documented in this file. The format foll
   that fails writes nothing; a restore that fails turns the command into an error, even
   after a successful write, because the decoder is then not as it was found - and that
   error carries `details.write` (`cv`, `value`, `state`: `written` with its `verified`,
-  `failed` with the `error` code, or `not_sent`; an open set), with the hint opening on
-  it, so a write that landed is never read as one that failed. The pair found is put back rather than a fixed "neutral" one: the ZIMO
+  `failed` with the `error` code, `unknown` with the `error` code when the write was sent
+  and its read-back could not be settled (`cv_read_unconfirmed` - not a failure: whether
+  the decoder kept the value is not established), or `not_sent`; an open set), with the
+  hint opening on it, so a write that landed is never read as one that failed. The pair found is put back rather than a fixed "neutral" one: the ZIMO
   MS manual (EN) says to reset the CV page after programming (p. 68) but names three
   different neutral pairs (pp. 68, 69, 70), and NMRA S-9.2.2 defines none. It matters
   beyond railctl: JMRI's ZIMO MS decoder definitions address CV257-512 by plain number and

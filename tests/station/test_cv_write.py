@@ -2035,6 +2035,37 @@ def test_a_restore_that_fails_after_a_failed_write_keeps_the_write_error_as_cont
     }
 
 
+def test_a_restore_that_fails_after_an_unsettled_read_back_does_not_call_the_write_failed(
+    prog_track, monkeypatch
+):
+    """The station echoed the write and the read-back escalation could not
+    settle it: `cv_read_unconfirmed`, whose own contract is that whether the
+    decoder kept the value is not established, in either direction. `failed`
+    would turn that into a measured no. It is the third outcome, by name."""
+    programmer = prog_track.station.programmer
+    _ProgTrackDecoder(programmer, monkeypatch, ignored={(31, 0)})
+
+    def service_write(cv, value, **kwargs):
+        raise CvReadUnconfirmedError(
+            f"CV{cv} was written {value}; the read-back said 0 and a confirmed re-read "
+            f"then said {value} twice",
+            cv=cv,
+            details={"reads": [0, value, value], "reason": "read_back_disagreed", "wrote": value},
+        )
+
+    monkeypatch.setattr(programmer, "service_write", service_write)
+    with pytest.raises(CvVerifyError) as caught:
+        _write_restoring(prog_track)
+    assert caught.value.details["page_phase"] == "restore"
+    assert isinstance(caught.value.__context__, CvReadUnconfirmedError)
+    assert caught.value.details["write"] == {
+        "cv": INDEXED,
+        "value": 7,
+        "state": "unknown",
+        "error": "cv_read_unconfirmed",
+    }
+
+
 def test_a_restore_that_fails_after_a_failed_selection_says_the_cv_was_never_sent(
     prog_track, monkeypatch
 ):
