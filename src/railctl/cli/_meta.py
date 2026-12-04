@@ -1451,6 +1451,73 @@ _ERROR_DETAIL_FIELDS: Final[dict[str, tuple[dict[str, object], ...]]] = {
                 },
             ],
         },
+        # The one key that changes this row's own two columns. `exit_code` and
+        # `retryable` above are computed from the bare class, which can never
+        # carry a detail, so the instance that answers differently has to be
+        # published here or a caller reading only the manifest is told the
+        # wrong thing about it.
+        {
+            "name": errors.PAGE_PHASE_KEY,
+            "summary": (
+                "Which CV31/CV32 index-page step the missing acknowledgement belongs "
+                "to. Absent when it was the CV read or write itself. An open set: treat "
+                "a value not listed here as the row's default."
+            ),
+            "values": [
+                {
+                    "value": "pre_read",
+                    "summary": (
+                        "Reading the pair as found, before anything was written. Exit 7, "
+                        "retryable true, like the row."
+                    ),
+                },
+                {
+                    "value": "select",
+                    "summary": (
+                        "Selecting the requested page. The indexed CV was not written. "
+                        "Exit 7, retryable true, like the row."
+                    ),
+                },
+                {
+                    "value": errors.PAGE_PHASE_RESTORE,
+                    "summary": (
+                        "Putting the pair found back. THIS INSTANCE IS EXIT 9, RETRYABLE "
+                        "FALSE, unlike the row: the index page was not put back, and a "
+                        "rerun would take the page the failed run left selected for the "
+                        "one the decoder started on. Read CV31/CV32 first."
+                    ),
+                },
+            ],
+        },
+        {
+            "name": "attempts",
+            "summary": (
+                "How many attempts stand behind this error, when more than one was made: "
+                "2 after a service-mode operation that railctl ran again once the session "
+                "gap had been waited out, the POM read's own attempt count on the main "
+                "track. Absent after a single attempt. The error stays retryable either "
+                "way; retry a few times, not without end - a CV that still does not "
+                "acknowledge is unknown, not absent."
+            ),
+        },
+        {
+            "name": "ready_streak",
+            "summary": (
+                "Only with no_ack_source inferred: how many times in a row the station "
+                "answered 61 11 before railctl stopped waiting."
+            ),
+        },
+        {
+            "name": "write",
+            "summary": (
+                "Present when a write had already gone out before this error: an object "
+                "{cv, value, state, verified}. On the error of a verification read-back "
+                "it is state written, verified null - the write was sent, and nothing "
+                "read it back; do not assume the CV is unchanged. On a page_phase "
+                "restore error it says what happened to the indexed CV (state not_sent, "
+                "failed or written; an open set)."
+            ),
+        },
     ),
 }
 

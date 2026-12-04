@@ -47,6 +47,11 @@ RESERVED_CODES: Final[frozenset[str]] = frozenset({USAGE_CODE, INTERNAL_CODE})
 # invocations"; `errors.EXIT_CODES` has the rest). This set is per CODE; the one instance of
 # that code that is not retryable is decided in `errors.exit_code_for`, and
 # `_errors.report_for` takes its `retryable` from there.
+#
+# "Retrying a real answer" has one known case inside this set too: a CV that never
+# acknowledges a read (CV100 on the reference decoder) is `decoder_no_ack` every time.
+# One failure cannot tell it from a flaky read, so the code stays here and the bound is
+# stated instead - in the hint, in exit code 7's sentence and on the schema row.
 RETRYABLE_CODES: Final[frozenset[str]] = frozenset(
     {"link_timeout", "station_busy", "port_busy", "decoder_no_ack"}
 )

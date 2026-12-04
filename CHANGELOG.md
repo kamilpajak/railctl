@@ -84,7 +84,9 @@ All notable changes to this project are documented in this file. The format foll
   indexed read or write. A rerun of that would take the page the failed run left selected
   for the one the decoder started on, so it must be put back by hand first. `retryable`
   and `exit_code` always agree inside one envelope. `railctl schema` lists the code with
-  `retryable: true`, `exit_code: 7`.
+  `retryable: true`, `exit_code: 7`, and names the exception on the same row: its
+  `details` now document `page_phase` (with `restore` marked exit 9, retryable false),
+  `attempts`, `ready_streak` and `write` beside `no_ack_source`.
 - **The no-acknowledgement hint no longer names a cause nobody established.** It lists the
   candidates as candidates (a session opened too soon, a decoder that acknowledges only
   some of the time, wheel contact) and says a rerun is safe. "The session-gap retry

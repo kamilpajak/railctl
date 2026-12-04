@@ -658,7 +658,7 @@ UNMAPPED_EXIT_CODE: Final[int] = INTERNAL_EXIT_CODE
 #: `details["page_phase"]` on an error raised while putting CV31/CV32 back to the
 #: pair found before an indexed read or write (`station/programming.py`,
 #: `PagePhase`). Spelled here as well because `_retry_would_mislead` reads it;
-#: `tests/unit/test_no_ack_retryable.py` ties the two spellings together through
+#: `tests/cli/test_no_ack_retryable.py` ties the two spellings together through
 #: the programmer's own tagging function.
 PAGE_PHASE_KEY: Final[str] = "page_phase"
 PAGE_PHASE_RESTORE: Final[str] = "restore"
@@ -688,6 +688,8 @@ def _retry_would_mislead(exc: BaseException) -> bool:
     raised in the same phase carry the same hazard and are still published
     retryable; that predates this function and is recorded as a finding rather
     than changed here, where it would move two published exit codes unasked.
+    `tests/cli/test_no_ack_retryable.py` holds both at exit 7, so widening this
+    veto is a decision somebody makes and not a line somebody deletes.
     """
     if not isinstance(exc, DecoderNoAckError):
         return False

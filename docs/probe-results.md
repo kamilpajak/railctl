@@ -1430,6 +1430,23 @@ never answers and its neighbours always do.
 as a single read. The decoder genuinely did not acknowledge; recording anything else would
 invent a value.
 
+*Amended after `decoder_no_ack` became retryable.* The paragraph above was written when
+that code exited 9 with `retryable: false`. It now exits **7** with `retryable: true`,
+because for most missing acknowledgements a rerun is the measured remedy (the session gap
+above; a PIKO decoder that acknowledges about half its reads). For CV100 that answer is
+wrong in the one way this section proves: `cv read 100` will exit 7 every time, and a
+caller that retries on 7 without a limit never stops. The tool cannot fix that from inside
+one run - a single `61 13` from CV100 and a single `61 13` from a flaky read are the same
+bytes - so it states the bound instead of pretending to know: the hint, exit code 7's
+sentence in `--help` and the `decoder_no_ack` row of `railctl schema` all say to retry a
+few times and then treat the CV as unknown, and the read's hint lists "a CV that holds a
+live measurement and never acknowledges a read" among its candidates. `details.attempts: 2`
+says railctl's own gap-waited retry already failed; it does not turn `retryable` off, since
+on the PIKO two misses in a row is one run in four. The same CV inside `cv read 99-101` is
+a `failed` row under exit 8, as before: there the neighbours answered and the run has a
+result to deliver. Not re-measured on the bench for this amendment; it describes what the
+code publishes for the bytes recorded above.
+
 One wart, worth its own issue: the `61 13` hint says to check the wheel contact and warns
 about the 750 mA programming output. In run 1 to 3 two other CVs answered in that same
 session, so contact and current cannot be the cause, and the advice sends an operator to

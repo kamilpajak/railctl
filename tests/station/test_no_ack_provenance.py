@@ -284,8 +284,7 @@ def test_every_raise_site_in_the_package_states_its_source():
 
 def test_railctl_schema_lists_the_field_and_both_values():
     row = next(row for row in error_codes() if row["code"] == "decoder_no_ack")
-    (field,) = row["details"]
-    assert field["name"] == NO_ACK_SOURCE_KEY
+    field = next(f for f in row["details"] if f["name"] == NO_ACK_SOURCE_KEY)
     assert [value["value"] for value in field["values"]] == list(NO_ACK_SOURCES)
     assert all(value["summary"] for value in field["values"])
     # The published summary no longer says every no-ack is a station 61 13.
