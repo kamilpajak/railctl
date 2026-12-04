@@ -160,18 +160,46 @@ SERVICE_ENCODING_ORDER: Final[tuple[tuple[str, CvEncoding], ...]] = (
 UNEXERCISED_BANDS: Final[frozenset[int]] = frozenset({2, 3})  # 63 16 / 63 17, never answered here
 
 
-def no_ack_hint(*, answered_in_session: bool) -> str:
-    """What to tell an operator whose CV answered `61 13`.
+#: Appended to the hint by `_retry_once_for_unknown_gap`, and ONLY by it, after
+#: its second attempt has also failed. The hint used to say "the session-gap
+#: retry already ran" on every `61 13`, including the ones no retry had been
+#: run for - a read inside a batch, or any session after the first of an
+#: invocation. That is the claim docs/probe-results.md records under "The retry
+#: that reported itself and never ran"; it survived the fix to the retry itself
+#: because the sentence was unconditional. It is now stated by the code that
+#: does the retrying, after it has done it.
+SESSION_RETRY_NOTE: Final[str] = (
+    "railctl already ran this once more after waiting out the session gap, and got no "
+    "acknowledgement the second time either"
+)
 
-    Two situations wear the same reply. When nothing has answered, the track
-    is the first thing to check - the M8 acceptance proved a `61 13` can also
-    be the tool's own timing, which is why the retry is named as already
-    spent (`_retry_once_for_unknown_gap`). But when another CV answered inside
-    THIS open session, the decoder is demonstrably in contact and drawing
-    acknowledgement current, so sending the operator to look at the wheels
-    describes something the run has already disproved (issue #46). Measured
-    2026-08-19: `cv read 99-101` returned CV99 and CV101 and refused CV100,
-    four times over, and the advice was to check the contact.
+
+def no_ack_hint(*, answered_in_session: bool, operation: Literal["read", "write"]) -> str:
+    """What to tell an operator whose CV was not acknowledged.
+
+    It names what is established and nothing else. The cause of a missing
+    acknowledgement is usually NOT established, and the two earlier versions
+    of this text each blamed one anyway: first "use POM instead", then "check
+    the wheels ... sound decoders can also fail on a 750 mA programming
+    output" - which docs/probe-results.md ("The session gap crosses
+    invocations") found wrong on the day it was first printed, the cause there
+    being this tool's own timing. A second decoder then turned out to
+    acknowledge only about half its reads on this station, confirmed in its
+    vendor's own tool. So the candidates are listed as candidates.
+
+    Two situations still differ, because one of them rules something out. When
+    another CV answered inside THIS open session, the decoder is demonstrably
+    in contact and drawing acknowledgement current, so sending the operator to
+    look at the wheels describes something the run has already disproved
+    (issue #46). Measured 2026-08-19: `cv read 99-101` returned CV99 and CV101
+    and refused CV100, four times over, and the advice was to check the
+    contact. What that does NOT establish is why this CV stayed silent, so the
+    hint no longer concludes it "never acknowledges".
+
+    Both say that running the command again is safe, since `decoder_no_ack` is
+    published retryable (`errors.EXIT_CODES`), and for a write they say what
+    "safe" rests on: the same value is written again, and what the failed
+    attempt did to the decoder is not known.
 
     The scope is one SESSION, not one invocation, and deliberately so. Inside
     an open session the contact and the programming current are shared by
@@ -180,17 +208,27 @@ def no_ack_hint(*, answered_in_session: bool) -> str:
     is reopened is the measured behaviour issue #22 is about, so an earlier
     session's success is not evidence about this one.
     """
+    if operation == "write":
+        again = (
+            "running the same command again is safe - it writes the same value, and a "
+            "verified write is read back - but whether THIS attempt reached the decoder is "
+            "not known, so do not assume the CV is unchanged"
+        )
+    else:
+        again = "running the same command again is safe and is the way to tell them apart"
     if answered_in_session:
         return (
             "another CV answered inside this same service session, so the wheel contact "
-            "and the programming current are not the cause - this CV did not acknowledge. "
-            "Some CVs hold a live measurement rather than a stored value and never "
-            "acknowledge a read"
+            "and the programming current are not the cause - this CV was not acknowledged "
+            "this time. Why is not established: some CVs hold a live measurement rather "
+            "than a stored value and never acknowledge a read, and some decoders "
+            f"acknowledge only some of the time on this station; {again}"
         )
     return (
-        "decoder did not acknowledge, and the session-gap retry already ran - "
-        "check the wheels are making contact with the programming track; sound "
-        "decoders can also fail on a 750 mA programming output"
+        "the decoder did not acknowledge, and the cause is not established: a session "
+        "opened too soon after the previous one closed, a decoder that acknowledges only "
+        "some of the time on this station, or the wheels not making contact with the "
+        f"programming track all look the same from here; {again}"
     )
 
 
@@ -457,12 +495,25 @@ class CvProgrammer:
             self._station.emit(
                 "service.session_retried",
                 {
-                    "reason": "first session of this invocation answered 61 13; the "
-                    "previous invocation's session may have closed moments ago",
+                    "reason": "first session of this invocation got no acknowledgement; "
+                    "the previous invocation's session may have closed moments ago",
                     "gap_s": self._station.timing.service_session_gap,
                 },
             )
+        # Outside the `except`, so a second failure is not chained to the first
+        # as "during handling of the above" - it is the outcome, not a side
+        # effect of reporting one.
+        try:
             return attempt()
+        except DecoderNoAckError as second:
+            # The only place entitled to say a retry ran: it just did. `attempts`
+            # is the count of SESSIONS behind this error, which is what a caller
+            # layering its own retry on top needs to add up honestly.
+            second.details = {**second.details, "attempts": 2}
+            second.hint = (
+                f"{second.hint}; {SESSION_RETRY_NOTE}" if second.hint else SESSION_RETRY_NOTE
+            )
+            raise
 
     def _await_session_gap(self) -> None:
         """Wait out `service_session_gap` if a session closed too recently.
@@ -625,16 +676,15 @@ class CvProgrammer:
             # is.
             # The hint no longer says "use POM instead": on this bench POM READ is
             # silence (R1), so that advice sent the operator to a mode that cannot
-            # verify. And it names the wheel contact FIRST, because the M8 acceptance
-            # proved a 61 13 can be the tool's own timing - now retried automatically
-            # before this error is ever raised (see _retry_once_for_unknown_gap).
+            # verify. Nor does it claim a retry ran: `_retry_once_for_unknown_gap`
+            # says that itself, and only after it has.
             #
-            # This call always takes the track branch today: a service write is
-            # its own session and its verification read-back is another one, so
-            # no read has answered inside the session a write fails in. It asks
-            # rather than hard-coding the answer, so the day a write shares a
+            # This call always takes the nothing-answered branch today: a service
+            # write is its own session and its verification read-back is another
+            # one, so no read has answered inside the session a write fails in. It
+            # asks rather than hard-coding the answer, so the day a write shares a
             # session with a read the hint follows without being edited.
-            hint = no_ack_hint(answered_in_session=self._session_answered)
+            hint = no_ack_hint(answered_in_session=self._session_answered, operation="write")
             if isinstance(outcome, NoAck):
                 raise DecoderNoAckError(
                     f"CV{cv} service-mode write: decoder did not acknowledge (61 13)",
@@ -1220,7 +1270,7 @@ class CvProgrammer:
         start: float,
     ) -> CvResult:
         # The write path composes the same hint, from the same function.
-        hint = no_ack_hint(answered_in_session=self._session_answered)
+        hint = no_ack_hint(answered_in_session=self._session_answered, operation="read")
         if isinstance(outcome, CvValue):
             if encoding is CvEncoding.SERVICE_EXT and page_index in UNEXERCISED_BANDS:
                 self._station.emit("cv.unexercised_band", {"cv": cv, "page": page_index})

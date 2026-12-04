@@ -116,8 +116,8 @@ EXIT_MEANINGS: Final[Mapping[int, str]] = MappingProxyType(
         USAGE_EXIT_CODE: "usage error - a bad flag, value, or missing argument",
         NOT_FOUND_EXIT_CODE: "the target was named and is not there",
         RETRYABLE_EXIT_CODE: (
-            "transient - the same invocation may succeed later; error.code says which of "
-            "the three retryable conditions it was"
+            "transient - the same invocation may succeed later; error.code says which "
+            "retryable condition it was"
         ),
         PARTIAL_EXIT_CODE: (
             "partial - some steps of this command completed and a later one failed; the "

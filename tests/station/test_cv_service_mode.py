@@ -440,12 +440,13 @@ def test_a_no_ack_outcome_raises_decoder_no_ack_and_still_runs_exit_once(
     assert bench.transport.script_pending == []
 
 
-def test_a_no_ack_hint_names_the_wheels_and_the_retry_never_pom(bench_factory, monkeypatch):
+def test_a_no_ack_hint_names_the_wheels_as_a_candidate_and_never_pom(bench_factory, monkeypatch):
     """The old hint said "use POM instead" - advice into a mode whose READ is silence on
-    this bench (R1), so it sent the operator somewhere that cannot verify. And the M8
-    acceptance measured that a `61 13` can be the tool's own inter-session timing, which
-    is retried automatically before this error is raised - so by the time an operator
-    reads this hint, the retry has run and the likeliest remaining cause is contact."""
+    this bench (R1), so it sent the operator somewhere that cannot verify. Its successor
+    said "the session-gap retry already ran" on every `61 13`, including this one, where
+    the history was known and no retry ran at all. Contact stays in the hint as one
+    candidate; the retry is claimed only by the code that performed it
+    (tests/station/test_no_ack_hint.py)."""
     capabilities = make_capabilities(z21_cv_opcodes=True)
     bench = bench_factory(capabilities=capabilities)
     programmer = bench.station.programmer
@@ -457,7 +458,7 @@ def test_a_no_ack_hint_names_the_wheels_and_the_retry_never_pom(bench_factory, m
         programmer.service_read(8)
     hint = caught.value.hint.lower()
     assert "wheels" in hint
-    assert "retry already ran" in hint
+    assert "retry already ran" not in hint
     assert "use pom instead" not in hint
 
 
@@ -974,13 +975,13 @@ def test_a_failure_after_a_success_in_the_same_session_does_not_blame_the_track(
     hint = outcomes[1].error.hint
     assert "another CV answered inside this same service session" in hint
     # The advice itself is what must be gone, not the word.
-    assert "check the wheels are making contact" not in hint
+    assert "wheels not making contact" not in hint
 
 
 def test_the_first_failure_of_a_session_still_sends_the_operator_to_the_track(
     bench_factory, monkeypatch
 ):
-    """Nothing has answered, so the track IS the thing to check.
+    """Nothing has answered, so the track is still a candidate.
 
     The contact advice is not being removed, it is being kept for the case it
     was written for. `service_read` on its own is exactly that case.
@@ -994,7 +995,7 @@ def test_the_first_failure_of_a_session_still_sends_the_operator_to_the_track(
     with pytest.raises(DecoderNoAckError) as caught:
         bench.station.programmer.service_read(8)
 
-    assert "check the wheels are making contact" in (caught.value.hint or "")
+    assert "wheels not making contact" in (caught.value.hint or "")
 
 
 def test_a_session_that_answered_does_not_vouch_for_the_next_one(bench_factory, monkeypatch):
@@ -1017,7 +1018,7 @@ def test_a_session_that_answered_does_not_vouch_for_the_next_one(bench_factory, 
     with pytest.raises(DecoderNoAckError) as caught:
         bench.station.programmer.service_read(8)
 
-    assert "check the wheels are making contact" in (caught.value.hint or "")
+    assert "wheels not making contact" in (caught.value.hint or "")
 
 
 def test_service_read_many_opens_one_session_for_every_cv(bench_factory, monkeypatch):

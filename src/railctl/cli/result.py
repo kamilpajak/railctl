@@ -38,9 +38,18 @@ USAGE_CODE: Final[str] = "usage"
 INTERNAL_CODE: Final[str] = "internal"
 RESERVED_CODES: Final[frozenset[str]] = frozenset({USAGE_CODE, INTERNAL_CODE})
 
-# Exactly these three: a script that retries on any other code is retrying a real answer
+# Exactly these four: a script that retries on any other code is retrying a real answer
 # (UnsupportedCommandError) or a bug (everything else), neither of which gets better on retry.
-RETRYABLE_CODES: Final[frozenset[str]] = frozenset({"link_timeout", "station_busy", "port_busy"})
+#
+# `decoder_no_ack` joined on measurement: a service-mode session opened too soon after the
+# previous one answers `61 13` and heals with a 3 s wait, and one decoder on this station
+# acknowledges only about half its reads (docs/probe-results.md, "The session gap crosses
+# invocations"; `errors.EXIT_CODES` has the rest). This set is per CODE; the one instance of
+# that code that is not retryable is decided in `errors.exit_code_for`, and
+# `_errors.report_for` takes its `retryable` from there.
+RETRYABLE_CODES: Final[frozenset[str]] = frozenset(
+    {"link_timeout", "station_busy", "port_busy", "decoder_no_ack"}
+)
 
 # The exit-code constants moved to `railctl.exit_codes` in 0.3.0 (#65). They are
 # NOT re-exported from here on purpose: a stale

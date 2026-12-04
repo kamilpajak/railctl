@@ -1572,9 +1572,10 @@ _COMMAND_EXIT_MEANINGS: Final[dict[str, dict[int, str]]] = {
             "decoder family that locks on it); address_set_incomplete (--with-address with "
             "CV1/CV17/CV18/CV29 not all ok in the file); or backup_file (the file is "
             "unreadable or malformed). It can also be one of the programming and station "
-            "failures every CV command inherits - decoder_no_ack, decoder_not_responding, "
-            "short_circuit and the rest - which stop a stage part-way rather than refusing "
-            "it. Ctrl-C is exit 130, and nothing is rolled back"
+            "failures every CV command inherits - decoder_not_responding, short_circuit and "
+            "the rest - which stop a stage part-way rather than refusing it; a "
+            "decoder_no_ack is among them only when it happened while CV31/CV32 were being "
+            "put back (details.page_phase restore), and exits 7 otherwise. Ctrl-C is exit 130, and nothing is rolled back"
         ),
     },
     # 0 is the row this command exists to state out loud. Every other command's

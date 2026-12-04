@@ -48,7 +48,12 @@ from railctl.errors import (
     TrackPowerError,
     exit_code_for,
 )
-from railctl.exit_codes import INTERNAL_EXIT_CODE, INTERRUPTED_EXIT_CODE, USAGE_EXIT_CODE
+from railctl.exit_codes import (
+    INTERNAL_EXIT_CODE,
+    INTERRUPTED_EXIT_CODE,
+    RETRYABLE_EXIT_CODE,
+    USAGE_EXIT_CODE,
+)
 from railctl.station.types import INDEXED_CV_RANGE
 
 
@@ -219,11 +224,17 @@ def report_for(
         merged_details["cv"] = cv
     if details:
         merged_details.update(details)
+    # One answer, read once: `retryable` and `exit_code` are the same fact in two
+    # fields, and `exit_code_for` may answer per instance (a no-acknowledgement
+    # during a page restore is not worth retrying - `errors._retry_would_mislead`).
+    # Deriving `retryable` from the code string alone would let the envelope say
+    # "retryable: true, exit_code: 9".
+    exit_code = exit_code_for(exc)
     return ErrorReport(
         code=code,
         message=str(exc),
-        retryable=code in RETRYABLE_CODES,
-        exit_code=exit_code_for(exc),
+        retryable=code in RETRYABLE_CODES and exit_code == RETRYABLE_EXIT_CODE,
+        exit_code=exit_code,
         details=merged_details,
         suggestions=(
             suggestions

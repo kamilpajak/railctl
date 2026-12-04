@@ -72,6 +72,26 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Changed
 
+- **`decoder_no_ack` is retryable: exit code 7 and `retryable: true`, where it was 9 and
+  `false`.** This changes what an existing field says for an existing code. The old value
+  was measured wrong (docs/probe-results.md, "The session gap crosses invocations"): a
+  service-mode session opened too soon after the previous one is answered `61 13` and
+  heals with a 3 s wait, and one decoder on this station acknowledges only about half its
+  reads. A rerun is safe for a write as well - it writes the same absolute value and reads
+  it back. **One instance keeps exit 9 and `retryable: false`:** a `decoder_no_ack` with
+  `details.page_phase: "restore"`, raised while CV31/CV32 were being put back after an
+  indexed read or write. A rerun of that would take the page the failed run left selected
+  for the one the decoder started on, so it must be put back by hand first. `retryable`
+  and `exit_code` always agree inside one envelope. `railctl schema` lists the code with
+  `retryable: true`, `exit_code: 7`.
+- **The no-acknowledgement hint no longer names a cause nobody established.** It lists the
+  candidates as candidates (a session opened too soon, a decoder that acknowledges only
+  some of the time, wheel contact) and says a rerun is safe. "The session-gap retry
+  already ran" is gone from the fixed text: it was printed on failures no retry had been
+  run for. When the first-session retry did run and failed too, the error says so -
+  `details.attempts: 2`, a sentence appended to the hint, and the
+  `service.session_retried` warning in the envelope.
+
 - **JSON shapes around the decoder's maker (catalog by manufacturer).**
   - The decoder's make is published as **`profile`**: the name of the catalog profile CV8
     selected - `"zimo-ms-mx"` (CV8 = 145), `"nmra"` (any other value read: the

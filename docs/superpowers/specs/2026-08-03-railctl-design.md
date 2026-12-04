@@ -942,7 +942,7 @@ internal-error code for anything unmapped. The map is applied once, in `cli/_err
 | 1 | unhandled internal error (a bug), and anything outside this project's exception tree |
 | 2 | the invocation was malformed - a bad flag, value or missing argument, plus `ConfirmationRequiredError` and LI status `01 09 08`. Fix the command line; never retry |
 | 4 | the target was named and is not there. Reserved for `PortNotFound` and nothing else |
-| 7 | transient: the same invocation may succeed later. Exactly `LinkTimeout`, `StationBusyError` and `PortBusy` - the three classes whose `code` is in `result.RETRYABLE_CODES`, and no others |
+| 7 | transient: the same invocation may succeed later. Exactly `LinkTimeout`, `StationBusyError`, `PortBusy` and `DecoderNoAckError` - the four classes whose `code` is in `result.RETRYABLE_CODES`, and no others. One instance of the last is excepted: a `decoder_no_ack` with `details.page_phase: "restore"` exits 9 with `retryable: false`, because a rerun would take the index page the failed run left selected for the one the decoder started on |
 | 8 | partial: some steps of a multi-step mutation ran and a later one failed. Names no class - a partial run is a RESULT, and the report of what completed goes to stdout |
 | 9 | the operation failed for a real reason - the hardware, the decoder, or a file. Some thirty classes share this, and `error.code` is what tells them apart |
 | 130 | the operator interrupted the run (`AbortedError`), the shell's convention for a process ended by SIGINT |
