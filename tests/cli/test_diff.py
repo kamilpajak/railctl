@@ -199,7 +199,14 @@ class FakeDiffStation:
         emit_events: list[tuple[str, dict[str, object]]] | None = None,
     ) -> None:
         self.capabilities = SERVICE_CAPS
-        self.values: dict[int, int] = {31: 0, 32: 0, **LIVE_BEFORE, **(values or {})}
+        # CV8 answers ZIMO's 145, the make every fixture file records.
+        self.values: dict[int, int] = {
+            31: 0,
+            32: 0,
+            8: MANUFACTURER_ID,
+            **LIVE_BEFORE,
+            **(values or {}),
+        }
         self.read_errors = read_errors or {}
         self.batch_errors = batch_errors or {}
         self.interrupt_on_batch = interrupt_on_batch
@@ -448,7 +455,8 @@ def test_the_online_form_writes_nothing_at_all(monkeypatch, tmp_path):
     result = invoke(str(file_a(tmp_path)))
     assert result.exit_code == 0, result.stderr
     assert fake.writes == []
-    assert fake.reads == [31, 32]
+    # The page pair, then CV8 for the catalog view - reads, all three.
+    assert fake.reads == [31, 32, 8]
 
 
 def test_the_live_pass_skips_the_never_restored_cvs(monkeypatch, tmp_path):

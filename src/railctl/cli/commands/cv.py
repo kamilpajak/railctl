@@ -10,11 +10,30 @@ The three-valued rule at this layer (ADDENDUM A4): a read that got silence is
 from the list. A read the mode could not reach is `skipped` with a reason.
 Silence is not a value.
 
+`cv read` names a CV from the catalog only where the catalog's meaning holds
+on the decoder that answered. An NMRA-standard entry is named on any decoder;
+a ZIMO-specific one only when CV8 reads 145, so a read that asks for one also
+reads CV8 (once, after the batch, unless CV8 was asked for anyway). Another
+make, or a CV8 that did not answer, leaves those rows unnamed and says why in
+`cv.zimo_names_withheld`; the result carries `manufacturer_id` and `zimo`
+(`true` / `false` / `null`).
+
+`cv write` applies the same rule to a ZIMO-specific CV's name AND bound. On
+the programming track it reads CV8 first (a soft read: silence is unknown,
+not a failure). 145: ZIMO's name and bound, as before. Another make: no ZIMO
+name and no ZIMO bound - only a byte's. Unknown, which on the main track is
+always, since no POM read answers there: ZIMO's bound still holds, because a
+refusal is undone by a rerun and a write past a ZIMO's bound is not, but the
+refusal says the bound is ZIMO's and the maker unknown, and a successful
+write is not given ZIMO's name. An NMRA-standard CV costs no CV8 read.
+
 `cv write` is the first command whose job is to CHANGE the decoder, and every
 safety property is explicit here rather than emergent:
 
 * the catalog's min/max are ENFORCING on write - the refusal goes out before
-  any telegram, `cv_out_of_range` - and only ADVISORY on read, where the decoder's own
+  any telegram (for a ZIMO-specific CV on the programming track, before any
+  write: CV8 is read to decide whose bound it is), `cv_out_of_range` - and only
+  ADVISORY on read, where the decoder's own
   value is the measurement and the catalog is the opinion;
 
 * writes to `CONFIRM_CVS` ({1, 8, 17, 18, 29, 31, 32, 144}: the address CVs,
@@ -53,7 +72,15 @@ from typing import Final
 
 import typer
 
-from railctl.catalog import CatalogEntry, load_catalog
+from railctl.catalog import (
+    MANUFACTURER_CV,
+    ZIMO_MANUFACTURER_ID,
+    CatalogEntry,
+    catalog_for,
+    is_zimo,
+    load_catalog,
+    zimo_specific_cvs,
+)
 from railctl.cli._errors import ABORTED_MESSAGE, PAGE_READ_ASSUME_YES, run
 from railctl.cli._meta import (
     CV_PAGE_OPT,
@@ -113,10 +140,15 @@ from railctl.station import (
     CvSpec,
     PageSelection,
     ProgMode,
+    Station,
     resolve_mode,
 )
 
 _CV_READ_META = command_meta("cv read")
+
+#: The warning a `cv read` carries when a requested CV's catalog name is
+#: ZIMO's alone and CV8 did not say ZIMO - another make, or no answer.
+WARNING_ZIMO_NAMES_WITHHELD: Final[str] = "cv.zimo_names_withheld"
 _CV_WRITE_META = command_meta("cv write")
 
 # Read off the metadata rows, never retyped - the manifest says what a command
@@ -361,6 +393,126 @@ def _catalog_name(catalog: Mapping[int, CatalogEntry], cv: int) -> str:
     return entry.slug if entry is not None else ""
 
 
+def _manufacturer_for(
+    station: Station,
+    cvs: Sequence[int],
+    by_cv: Mapping[int, CvReadOutcome],
+    catalog: Mapping[int, CatalogEntry],
+    *,
+    address: int | None,
+    mode: ProgMode,
+) -> int | None:
+    """CV8, as far as this `cv read` needs it - `None` is unknown.
+
+    Asked only when a requested CV's catalog name is ZIMO's alone: an
+    NMRA-standard CV is named the same on every decoder, and a read that
+    names nothing ZIMO-specific costs no extra telegram. CV8 among the
+    requested CVs is used as read; otherwise it is read once more, after the
+    batch. Its silence or failure is not this command's failure - the rows
+    asked for stand - it only leaves the maker unknown, and an unknown maker
+    gets no ZIMO names (the `cv.zimo_names_withheld` warning says so).
+    """
+    asked = by_cv.get(MANUFACTURER_CV)
+    if asked is not None:
+        return None if asked.result is None else asked.result.value
+    zimo_only = zimo_specific_cvs(catalog)
+    if not any(cv in zimo_only for cv in cvs):
+        return None
+    try:
+        return station.cv_read(MANUFACTURER_CV, address=address, mode=mode).value
+    except RailctlError:
+        return None
+
+
+def _soft_manufacturer(station: Station, *, mode: ProgMode) -> int | None:
+    """CV8 for `cv write`, or `None` - unknown - when it did not answer. Its
+    failure is not the write's: it only leaves the maker undecided."""
+    try:
+        return station.cv_read(MANUFACTURER_CV, address=None, mode=mode).value
+    except RailctlError:
+        return None
+
+
+def _refuse_outside_zimo_bound(
+    entry: CatalogEntry, value: int, *, manufacturer_id: int | None, main: bool
+) -> None:
+    """ZIMO's bound for a ZIMO-specific CV, applied as far as CV8 allows.
+
+    CV8 = 145: ZIMO's bound is the decoder's, enforcing as for any catalog
+    entry. Another number: ZIMO's bound is not this decoder's, and nothing is
+    refused on it. Unknown: ZIMO's bound still holds - refusing is undone by a
+    rerun, writing past a ZIMO's bound is not - but the refusal says it is
+    ZIMO's and that the maker is unknown, never that the decoder has it.
+    """
+    if entry.min <= value <= entry.max or is_zimo(manufacturer_id) is False:
+        return
+    bound = f"CV{entry.num} ({entry.slug}) takes {entry.min}..{entry.max} on a ZIMO, got {value}"
+    hint: str | None = None
+    if is_zimo(manufacturer_id):
+        why = (
+            f"CV8 reads {ZIMO_MANUFACTURER_ID}, so this decoder is one; refused before any "
+            f"write went out (only CV8 was read) - the catalog is enforcing on write"
+        )
+    elif main:
+        why = (
+            "nothing on the main track can read CV8, so whether this decoder is a ZIMO is "
+            "unknown and ZIMO's bound holds; refused before any telegram went out"
+        )
+        hint = (
+            "write it on the programming track, where CV8 can be read: another make's "
+            "decoder is not held to ZIMO's bound"
+        )
+    else:
+        why = (
+            "CV8 did not answer, so whether this decoder is a ZIMO is unknown and ZIMO's "
+            "bound holds; refused before any write went out (only CV8 was read)"
+        )
+        hint = "rerun once CV8 answers: another make's decoder is not held to ZIMO's bound"
+    raise CvOutOfRangeError(
+        f"{bound}; {why}",
+        cv=entry.num,
+        hint=hint,
+        details={
+            "reason": REASON_VALUE_OUT_OF_RANGE,
+            "value": value,
+            "min": entry.min,
+            "max": entry.max,
+            # Whose bound it is, three-valued like every CV8 fact here.
+            "manufacturer_id": manufacturer_id,
+            "zimo": is_zimo(manufacturer_id),
+        },
+    )
+
+
+def _warn_zimo_write_unnamed(
+    outcome: CommandResult, entry: CatalogEntry, *, manufacturer_id: int | None, main: bool
+) -> None:
+    """The `cv.zimo_names_withheld` a written ZIMO-specific CV carries when
+    CV8 did not say ZIMO: no name, and which of the two cases it was."""
+    if manufacturer_id is not None:
+        why = (
+            f"CV8 reads {manufacturer_id}, not ZIMO's {ZIMO_MANUFACTURER_ID}, so neither "
+            f"ZIMO's name nor its {entry.min}..{entry.max} bound applied"
+        )
+    elif main:
+        why = (
+            "nothing on the main track can read CV8, so who made this decoder is unknown; "
+            f"ZIMO's {entry.min}..{entry.max} bound was applied and its name was not"
+        )
+    else:
+        why = (
+            "CV8 did not answer, so who made this decoder is unknown; "
+            f"ZIMO's {entry.min}..{entry.max} bound was applied and its name was not"
+        )
+    outcome.warn(
+        WARNING_ZIMO_NAMES_WITHHELD,
+        f"CV{entry.num}: the catalog names this CV by ZIMO's meaning only, and {why}",
+        cvs=[entry.num],
+        manufacturer_id=manufacturer_id,
+        zimo=is_zimo(manufacturer_id),
+    )
+
+
 def _label(cv: int, name: str) -> str:
     return f"CV{cv} {name}" if name else f"CV{cv}"
 
@@ -545,6 +697,8 @@ def build_cv_read(
     mode: ProgMode,
     address: int | None,
     catalog: Mapping[int, CatalogEntry],
+    manufacturer_id: int | None = None,
+    withheld: Sequence[int] = (),
 ) -> CommandResult:
     """One row per requested CV, in request order, statuses per ADDENDUM A4.
 
@@ -552,6 +706,11 @@ def build_cv_read(
     value - a skip included, because "not read" is not "read". A batch with
     both kinds is a partial result (exit 8, `ok: false`): what completed is
     reported, what did not is named, and neither hides the other.
+
+    `catalog` is the view that applies to the decoder (`catalog_for`), and
+    `withheld` the requested CVs it left unnamed because their catalog
+    meaning is ZIMO's and CV8 did not say ZIMO. `manufacturer_id` is CV8 as
+    read in this command, `None` when it was not read or did not answer.
     """
     result = CommandResult(schema=CV_READ_SCHEMA, command="cv read")
     rows: list[dict[str, object]] = []
@@ -614,9 +773,28 @@ def build_cv_read(
         "ok": ok_count,
         "failed": failed,
         "cvs": rows,
+        # Three-valued, as CV8 was found: true = 145, false = another make,
+        # null = not read (no ZIMO-specific CV was asked for) or no answer.
+        "manufacturer_id": manufacturer_id,
+        "zimo": is_zimo(manufacturer_id),
     }
     if silent and mode is ProgMode.SERVICE:
         result.warn("cv.no_response", SILENCE_GUIDANCE, cvs=list(silent))
+    if withheld:
+        listed = ", ".join(f"CV{cv}" for cv in withheld)
+        if manufacturer_id is None:
+            why = "CV8 did not answer, so who made this decoder is unknown"
+        else:
+            why = f"CV8 reads {manufacturer_id}, not ZIMO's {ZIMO_MANUFACTURER_ID}"
+        result.warn(
+            WARNING_ZIMO_NAMES_WITHHELD,
+            f"{listed}: the catalog names {'these' if len(withheld) > 1 else 'this'} by "
+            f"ZIMO's meaning only, and {why}; shown unnamed rather than under a meaning "
+            f"that may not hold on this decoder",
+            cvs=list(withheld),
+            manufacturer_id=manufacturer_id,
+            zimo=is_zimo(manufacturer_id),
+        )
     if failed:
         result.ok = False
         result.exit_code = PARTIAL_EXIT_CODE
@@ -932,10 +1110,13 @@ def register(app: typer.Typer) -> None:
                 else:
                     resolved_address = None
                     print(PROG_TRACK_NOTICE, file=output.stderr)
+                # Named from the NMRA view: nothing has read CV8 yet, so a
+                # ZIMO-only name here would be a claim about an unknown decoder.
+                unidentified = catalog_for(catalog, None)
                 specs = [
                     CvSpec(
                         cv=cv,
-                        name=_catalog_name(catalog, cv),
+                        name=_catalog_name(unidentified, cv),
                         page=declared_page if cv in INDEXED_CV_RANGE else None,
                     )
                     for cv in cvs
@@ -970,8 +1151,17 @@ def register(app: typer.Typer) -> None:
                     # its own code and exit, not a partial result with no
                     # partial in it.
                     raise _with_guidance(outcomes[0].error, mode=resolved)
+                manufacturer_id = _manufacturer_for(
+                    station, cvs, by_cv, catalog, address=resolved_address, mode=resolved
+                )
+                view = catalog_for(catalog, manufacturer_id)
                 outcome = build_cv_read(
-                    outcomes, mode=resolved, address=resolved_address, catalog=catalog
+                    outcomes,
+                    mode=resolved,
+                    address=resolved_address,
+                    catalog=view,
+                    manufacturer_id=manufacturer_id,
+                    withheld=[cv for cv in cvs if cv in catalog and cv not in view],
                 )
                 events.attach_to(outcome)
                 outcome.link = link_info(station, settings)
@@ -1048,8 +1238,17 @@ def register(app: typer.Typer) -> None:
                     details={"reason": "verify_on_main"},
                 )
             entry = catalog.get(number)
-            name = entry.slug if entry is not None else ""
-            if entry is not None and not entry.min <= value <= entry.max:
+            # A ZIMO-specific entry's name and bound are ZIMO's alone, and
+            # are applied after CV8 is known (`_zimo_write_view`), never
+            # presented as another make's.
+            zimo_entry = entry if entry is not None and not entry.nmra else None
+            name = entry.slug if entry is not None and zimo_entry is None else ""
+            if zimo_entry is not None and track == TRACK_MAIN:
+                # Nothing on the main track can read CV8 (docs/probe-results.md
+                # R1), so the maker stays unknown and ZIMO's bound holds -
+                # refused here, before the station opens, and said to be ZIMO's.
+                _refuse_outside_zimo_bound(zimo_entry, value, manufacturer_id=None, main=True)
+            if entry is not None and zimo_entry is None and not entry.min <= value <= entry.max:
                 # ENFORCING on write (ADDENDUM A3): refused before any
                 # telegram, the bound named, `cv_out_of_range`.
                 raise CvOutOfRangeError(
@@ -1205,6 +1404,14 @@ def register(app: typer.Typer) -> None:
                     preflight(station, speed=None, action="a main-track (POM) CV write")
                 else:
                     print(PROG_TRACK_NOTICE, file=output.stderr)
+                manufacturer_id: int | None = None
+                if zimo_entry is not None and wanted is ProgMode.SERVICE:
+                    manufacturer_id = _soft_manufacturer(station, mode=wanted)
+                    _refuse_outside_zimo_bound(
+                        zimo_entry, value, manufacturer_id=manufacturer_id, main=False
+                    )
+                    if is_zimo(manufacturer_id):
+                        name = zimo_entry.slug
                 try:
                     written = station.cv_write(
                         number,
@@ -1254,6 +1461,13 @@ def register(app: typer.Typer) -> None:
                     verify=effective_verify,
                     reason=events.unverified_reason,
                 )
+                if zimo_entry is not None and not is_zimo(manufacturer_id):
+                    _warn_zimo_write_unnamed(
+                        outcome,
+                        zimo_entry,
+                        manufacturer_id=manufacturer_id,
+                        main=wanted is ProgMode.POM,
+                    )
                 events.attach_to(outcome)
                 outcome.link = link_info(station, settings)
                 outcome.station = station_info(station)

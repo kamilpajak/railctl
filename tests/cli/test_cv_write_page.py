@@ -46,6 +46,8 @@ THRESHOLD = 100
 MASTER_VOLUME_CV = 266
 VALUE = 35
 RESTING_PAGE = (0, 1)
+#: CV8 on the reference MS450P22.
+ZIMO_ID = 145
 
 ACK = encode(0x01, 0x04)
 STATUS_REQUEST = cmd_station_status()
@@ -105,7 +107,7 @@ def _service_bench(monkeypatch) -> Bench:
     _decoder_model(
         monkeypatch,
         bench,
-        {31: RESTING_PAGE[0], 32: RESTING_PAGE[1], MASTER_VOLUME_CV: VALUE},
+        {8: ZIMO_ID, 31: RESTING_PAGE[0], 32: RESTING_PAGE[1], MASTER_VOLUME_CV: VALUE},
     )
     return _install(monkeypatch, bench)
 
@@ -118,6 +120,12 @@ def _script_service_write(bench: Bench, cv: int, value: int) -> None:
 def _script_service_read(bench: Bench, cv: int) -> None:
     bench.expect(STATUS_REQUEST, reply=STATUS_POWER_ON)
     bench.expect(cmd_z21_cv_read(cv), reply=ACK)
+
+
+def _script_manufacturer_read(bench: Bench) -> None:
+    """CV8, read first on the programming track: CV266 is ZIMO-specific, and
+    its name and bound are ZIMO's only when CV8 says ZIMO."""
+    _script_service_read(bench, 8)
 
 
 def _script_pair_read(bench: Bench) -> None:
@@ -141,6 +149,7 @@ def test_a_prog_write_with_a_page_reads_the_pair_selects_writes_and_puts_the_pai
 ):
     bench = _service_bench(monkeypatch)
     # The pair as found, read BEFORE anything is written.
+    _script_manufacturer_read(bench)
     _script_pair_read(bench)
     _script_selection(bench, RESTING_PAGE)
     # The write itself, echo-confirmed, then the independent read-back.
@@ -196,8 +205,9 @@ def test_a_prog_write_with_a_page_says_it_was_confirmed_and_put_back_in_human_ou
         monkeypatch,
         bench,
         # pre-read, select echo, select read-back, restore echo, restore read-back
-        {31: [145, 0, 0, 145, 145], 32: [2, 1, 1, 2, 2], MASTER_VOLUME_CV: VALUE},
+        {8: ZIMO_ID, 31: [145, 0, 0, 145, 145], 32: [2, 1, 1, 2, 2], MASTER_VOLUME_CV: VALUE},
     )
+    _script_manufacturer_read(bench)
     _script_pair_read(bench)
     _script_selection(bench, RESTING_PAGE)
     _script_service_write(bench, MASTER_VOLUME_CV, VALUE)
@@ -228,8 +238,9 @@ def test_a_prog_write_whose_page_does_not_stick_names_the_pair_and_never_writes_
     ).open()
     # Per-CV answers in call order: the pre-read, the write echo, the
     # read-back, then the restore's echo and read-back.
-    _decoder_model(monkeypatch, bench, {31: [0, 0, 0, 0, 0], 32: [1, 0, 1, 1, 1]})
+    _decoder_model(monkeypatch, bench, {8: ZIMO_ID, 31: [0, 0, 0, 0, 0], 32: [1, 0, 1, 1, 1]})
     _install(monkeypatch, bench)
+    _script_manufacturer_read(bench)
     _script_pair_read(bench)
     _script_selection(bench, (0, 0))
     _script_selection(bench, RESTING_PAGE)
@@ -278,6 +289,7 @@ def test_a_prog_write_whose_pair_cannot_be_read_first_writes_nothing_and_says_so
         raise DecoderNotRespondingError("silent", cv=matcher.cv)
 
     monkeypatch.setattr(programmer, "await_result", silent)
+    _script_manufacturer_read(bench)
     _script_service_read(bench, 31)
 
     result = runner.invoke(app, [*_PROG_ARGV, "--format", "json"])
@@ -288,8 +300,9 @@ def test_a_prog_write_whose_pair_cannot_be_read_first_writes_nothing_and_says_so
     assert envelope["details"]["page_selection"]["state"] == "unknown"
     assert "nothing was written" in envelope["hint"]
     assert "may already have written" not in envelope["hint"]
-    # Only the status check and the one CV31 read went out - no write at all.
-    assert bench.sent == [STATUS_REQUEST, cmd_z21_cv_read(31)]
+    # Only reads went out - CV8 (silent too, so the maker is unknown and
+    # ZIMO's bound, which 35 is inside, held) and the one CV31 - no write.
+    assert bench.sent == [STATUS_REQUEST, cmd_z21_cv_read(8), STATUS_REQUEST, cmd_z21_cv_read(31)]
     # The read it suggests is of CV31 itself, which no page indexes: `--page`
     # there is refused as `page_not_applicable`, so it must not be added.
     assert envelope["suggestions"] == [
@@ -306,8 +319,9 @@ def test_a_prog_write_whose_restore_does_not_stick_says_the_page_is_unknown(monk
     _decoder_model(
         monkeypatch,
         bench,
-        {31: [145, 0, 0, 145, 145], 32: [2, 1, 1, 2, 1], MASTER_VOLUME_CV: VALUE},
+        {8: ZIMO_ID, 31: [145, 0, 0, 145, 145], 32: [2, 1, 1, 2, 1], MASTER_VOLUME_CV: VALUE},
     )
+    _script_manufacturer_read(bench)
     _script_pair_read(bench)
     _script_selection(bench, RESTING_PAGE)
     _script_service_write(bench, MASTER_VOLUME_CV, VALUE)
@@ -485,6 +499,7 @@ def test_an_interrupt_during_a_prog_write_puts_the_pair_back_and_never_says_main
     a `RailctlError`), and the `aborted` envelope speaks of the programming
     track - never the main track's "never puts the pair back"."""
     bench = _service_bench(monkeypatch)
+    _script_manufacturer_read(bench)
     _script_pair_read(bench)
     _script_selection(bench, RESTING_PAGE)
     bench.expect(STATUS_REQUEST, reply=STATUS_POWER_ON)
@@ -526,6 +541,7 @@ def test_an_interrupt_during_the_restore_still_records_that_the_cv_went_out_unve
     `page_selection.events` is the only trace that the CV went out unverified.
     Folding the event into the command's warning must not erase it here."""
     bench = _service_bench(monkeypatch)
+    _script_manufacturer_read(bench)
     _script_pair_read(bench)
     _script_selection(bench, RESTING_PAGE)
     _script_service_write(bench, MASTER_VOLUME_CV, VALUE)

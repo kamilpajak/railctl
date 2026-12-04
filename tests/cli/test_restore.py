@@ -31,6 +31,7 @@ from railctl.backup import (
 from railctl.cli._meta import command_meta
 from railctl.cli.commands.cv import PROG_TRACK_NOTICE, SILENCE_GUIDANCE
 from railctl.cli.commands.restore import (
+    DEGRADED_NO_SERIAL,
     NO_ROLLBACK,
     RECOVERY,
     RESTORE_SCHEMA,
@@ -788,6 +789,7 @@ def test_a_file_with_no_serial_degrades_to_a_warning_naming_what_matched(monkeyp
     assert warning["details"] == {
         "manufacturer_id": MANUFACTURER_ID,
         "decoder_type": MS450_TYPE,
+        "reason": DEGRADED_NO_SERIAL,
     }
     assert payload(result)["identity"]["serial_checked"] is False
 

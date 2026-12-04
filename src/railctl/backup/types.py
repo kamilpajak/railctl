@@ -26,8 +26,10 @@ BACKUP_SCHEMA: Final[str] = "railctl/backup/v1"
 #: `source` for a CV the curated catalog names.
 SOURCE_CATALOG: Final[str] = "catalog"
 
-#: `source` for a CV no catalog entry names - only an `--all` sweep produces
-#: these rows, and `restore` refuses to write them without `--include-sweep`.
+#: `source` for a CV no catalog entry that applies to the decoder names - an
+#: `--all` sweep produces these rows, and so does a curated backup whose CV8
+#: did not answer (ZIMO's CVs, read but unnamed); `restore` refuses to write
+#: them without `--include-sweep`.
 SOURCE_SWEEP: Final[str] = "sweep"
 
 

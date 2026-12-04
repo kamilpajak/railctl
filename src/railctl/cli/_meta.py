@@ -1008,7 +1008,11 @@ RESTORE_MERGE_CV29_OPT = Option(
 )
 RESTORE_INCLUDE_SWEEP_OPT = Option(
     name="--include-sweep",
-    help="also write rows the curated catalog does not name; no source produces them yet",
+    help=(
+        "also write rows no catalog entry that applies to this decoder names: --all sweep "
+        "rows, and the ZIMO-specific rows (CV250-253 among them) when the decoder is not a "
+        "ZIMO"
+    ),
     type="boolean",
     default=False,
 )
@@ -1121,7 +1125,10 @@ DIFF_MERGE_CV29_OPT = Option(
 )
 DIFF_INCLUDE_SWEEP_OPT = Option(
     name="--include-sweep",
-    help="also compare rows the curated catalog does not name; no source produces them yet",
+    help=(
+        "also compare rows no catalog entry that applies to both sides names: --all sweep "
+        "rows, and the ZIMO-specific rows when the two sides are not both a ZIMO"
+    ),
     type="boolean",
     default=False,
 )

@@ -56,7 +56,7 @@ from dataclasses import dataclass
 from typing import Final, Literal, Protocol
 
 from railctl.backup.types import CvRecord, ReadStatus
-from railctl.catalog import CatalogEntry
+from railctl.catalog import ZIMO_MANUFACTURER_ID, CatalogEntry
 from railctl.errors import (
     REASON_VALUE_OUT_OF_RANGE,
     AddressSetIncompleteError,
@@ -96,6 +96,42 @@ REASON_LIVE_UNREAD: Final[str] = (
 REASON_NOT_IN_CATALOG: Final[str] = (
     "the curated catalog does not name this CV, and no sweep source exists yet"
 )
+#: The three reasons a ZIMO-only row is withheld, one per case, because they
+#: are different facts and only the first is a measurement: CV8 read and not
+#: 145, CV8 not known on one side, and two sides whose CV8s disagree. A reason
+#: that said "CV8 is not 145" for the other two would report unknown, or a
+#: file that reads exactly 145, as measured not-ZIMO.
+_ZIMO_ONLY_LEAD: Final[str] = "the catalog's name and range for this CV are ZIMO's"
+_ZIMO_ONLY_TAIL: Final[str] = "so the CV is treated as one the catalog does not name"
+
+
+def reason_zimo_only_not_zimo(manufacturer_id: int) -> str:
+    """CV8 was read, on every side that has one, and is not ZIMO's 145."""
+    return (
+        f"{_ZIMO_ONLY_LEAD}, and CV8 reads {manufacturer_id}, not ZIMO's "
+        f"{ZIMO_MANUFACTURER_ID}, {_ZIMO_ONLY_TAIL}"
+    )
+
+
+def reason_zimo_only_unknown(whose: str) -> str:
+    """CV8 is not known for `whose` ("the file", "the decoder", ...) - which is
+    neither ZIMO nor not-ZIMO, so nothing here says it is not 145."""
+    return (
+        f"{_ZIMO_ONLY_LEAD}, and CV8 is not known for {whose}, so whether ZIMO's meaning "
+        f"holds is unknown; {_ZIMO_ONLY_TAIL}"
+    )
+
+
+def reason_zimo_only_disagree(mine: int, theirs: int, other: str) -> str:
+    """The file records CV8 = `mine` and `other` says `theirs`: two makes, and
+    no one meaning of the CV number to compare the two values under."""
+    return (
+        f"{_ZIMO_ONLY_LEAD}, and the file records CV8 = {mine} while {other} reads "
+        f"{theirs}, so the two sides have no one meaning to compare it under; "
+        f"{_ZIMO_ONLY_TAIL}"
+    )
+
+
 REASON_NEVER_RESTORED: Final[str] = (
     "the catalog marks this CV as never restored - it is read-only identity data or an "
     "index page selector, and writing it would change what the decoder claims to be"
@@ -177,8 +213,19 @@ def plan_restore(
     with_address: bool,
     merge_cv29: bool,
     include_sweep: bool,
+    zimo_only: frozenset[int] = frozenset(),
+    zimo_only_reason: str = "",
 ) -> list[PlannedWrite]:
     """The whole plan for one restore, in execution order.
+
+    `catalog` is the view that applies to THIS decoder (`catalog_for`), and
+    `zimo_only` names the CVs that view withheld because the decoder is not
+    known to be a ZIMO. Such a row is planned exactly like one no catalog
+    names - skipped unless `include_sweep`, never range-checked against
+    ZIMO's bounds - and it loses the file's name, which an older railctl wrote
+    from the ZIMO catalog whatever the decoder was. `zimo_only_reason` is the
+    skip's reason, and the caller picks it (`reason_zimo_only_*`) because only
+    the caller knows which of not-ZIMO, unknown and disagreement it has.
 
     `records` are the file's rows; `live` maps a CV number to the value read
     from the decoder just now, where `None` - or an absent key - means the live
@@ -212,6 +259,11 @@ def plan_restore(
             "whole, --merge-cv29 keeps the decoder's own long-address bit"
         )
 
+    if zimo_only and not zimo_only_reason:
+        # No default wording on purpose: any default would be the wrong one
+        # for two of the three cases.
+        raise ValueError("zimo_only needs zimo_only_reason: say which case withheld them")
+
     rows = {record.cv: record for record in records}
     if with_address:
         _require_whole_address_set(rows)
@@ -226,6 +278,9 @@ def plan_restore(
             with_address=with_address,
             merge_cv29=merge_cv29,
             include_sweep=include_sweep,
+            zimo_only_reason=(
+                zimo_only_reason if record.cv in zimo_only and record.cv not in catalog else ""
+            ),
         )
         for record in rows.values()
     ]
@@ -304,6 +359,7 @@ def _plan_one(
     with_address: bool,
     merge_cv29: bool,
     include_sweep: bool,
+    zimo_only_reason: str = "",
 ) -> PlannedWrite:
     """One row's verdict.
 
@@ -313,10 +369,15 @@ def _plan_one(
     read"). A read-only CV250 that happens to be `no_response` reported as
     `unreadable` would imply that a successful read would have restored it,
     which is false.
+
+    A non-empty `zimo_only_reason` marks a ZIMO-only row the decoder's view
+    withheld, and is the reason its skip carries.
     """
     num = record.cv
     stage = _stage_of(num)
-    name = record.name or (entry.slug if entry is not None else "")
+    # A withheld ZIMO row keeps no name: the file's is the ZIMO slug, and
+    # printing it would present ZIMO's meaning for a decoder that is not one.
+    name = "" if zimo_only_reason else record.name or (entry.slug if entry is not None else "")
 
     def row(action: Action, reason: str, new_value: int | None = None) -> PlannedWrite:
         return PlannedWrite(
@@ -334,7 +395,7 @@ def _plan_one(
         # M10 has no sweep sources, so this is every uncurated CV. The branch
         # exists for M11's `--all`, which is the first thing that can put one
         # in a file.
-        return row("skip", REASON_NOT_IN_CATALOG)
+        return row("skip", zimo_only_reason or REASON_NOT_IN_CATALOG)
     if num in never_write:
         return row("skip", REASON_NEVER_RESTORED)
     if record.status is not ReadStatus.OK:

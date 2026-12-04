@@ -41,7 +41,10 @@ Four more properties are load-bearing here rather than emergent:
   keep a CV set out of the wrong locomotive - a question only a write can get
   wrong. A read compares whatever is on the track and says what it found, and
   the file's `decoder` block is in the payload for a caller who wants to judge
-  that for themselves.
+  that for themselves. The online form does read live CV8, but only to decide
+  which catalog entries name both halves of a row (`agreed_manufacturer`); a
+  CV8 that disagrees with the file, or does not answer, refuses nothing and
+  withholds ZIMO's entries.
 
 Like `restore` this reads on the programming track alone, and for the same
 measured reason: on this station a POM CV read returns nothing at all
@@ -71,7 +74,18 @@ from typing import TYPE_CHECKING, Final, NoReturn
 import typer
 
 from railctl.backup import BackupDocument, PlannedWrite, plan_restore, read_backup
-from railctl.catalog import load_catalog
+from railctl.backup.plan import (
+    reason_zimo_only_disagree,
+    reason_zimo_only_not_zimo,
+    reason_zimo_only_unknown,
+)
+from railctl.catalog import (
+    MANUFACTURER_CV,
+    catalog_for,
+    is_zimo,
+    load_catalog,
+    zimo_specific_cvs,
+)
 from railctl.cli._errors import OutputContext, leave, report_for, run, usage_report
 from railctl.cli._meta import (
     DIFF_FILE_ARG,
@@ -356,26 +370,101 @@ def compare_offline(
     place the two forms are told apart.
     """
     page = _require_same_page(comparison, tuple(other.page), source=SOURCE_FILE)
-    return _plan(comparison, offline_live(other), offline_capabilities(other), catalog, page)
+    # Two files of two makes have no one meaning for a CV number to compare
+    # under, so the ZIMO names apply only when both files say ZIMO.
+    manufacturer, reason = agreed_manufacturer(
+        recorded_manufacturer(comparison.document),
+        recorded_manufacturer(other),
+        other=OTHER_FILE,
+    )
+    return _plan(
+        comparison,
+        offline_live(other),
+        offline_capabilities(other),
+        catalog,
+        page,
+        manufacturer,
+        reason,
+    )
 
 
 def compare_online(
     comparison: _Comparison, catalog: Mapping[int, CatalogEntry], station: Station
 ) -> DiffResult:
-    """FILE against the decoder on the programming track. Reads only."""
+    """FILE against the decoder on the programming track. Reads only.
+
+    The catalog view needs BOTH halves of each row to be the same make: the
+    file's value was recorded under the file's CV8, the live one comes from
+    whatever is on the track. So live CV8 is read too - as a soft read, whose
+    silence or failure leaves the decoder's maker unknown rather than failing
+    the diff - and ZIMO's entries apply only when it equals the file's 145.
+    That read is not `restore`'s identity gate (module docstring): a
+    disagreement refuses nothing, it only withholds the ZIMO-only rows and says
+    which of the two sides said what.
+    """
     page = _require_same_page(
         comparison,
         tuple(_read_live(station, cv) for cv in PAGE_SELECTOR_CVS),
         source=SOURCE_DECODER,
     )
-    wanted = live_probe_cvs(
-        comparison.document.cvs, catalog, include_sweep=comparison.invocation.include_sweep
+    manufacturer, reason = agreed_manufacturer(
+        recorded_manufacturer(comparison.document),
+        _soft_read(station, MANUFACTURER_CV),
+        other=LIVE_DECODER,
     )
-    specs = [CvSpec(cv=cv, name=_name(catalog, cv)) for cv in wanted]
+    view = catalog_for(catalog, manufacturer)
+    wanted = live_probe_cvs(
+        comparison.document.cvs, view, include_sweep=comparison.invocation.include_sweep
+    )
+    specs = [CvSpec(cv=cv, name=_name(view, cv)) for cv in wanted]
     live: dict[int, int | None] = {}
     for outcome in station.cv_read_many(specs, address=None, mode=ProgMode.SERVICE):
         live[outcome.spec.cv] = None if outcome.result is None else outcome.result.value
-    return _plan(comparison, live, station.capabilities, catalog, page)
+    return _plan(comparison, live, station.capabilities, catalog, page, manufacturer, reason)
+
+
+#: How the two halves of a comparison are named in a withheld row's reason.
+OTHER_FILE: Final[str] = "the other file"
+LIVE_DECODER: Final[str] = "the decoder"
+
+
+def agreed_manufacturer(
+    mine: int | None, theirs: int | None, *, other: str
+) -> tuple[int | None, str]:
+    """The manufacturer both sides of a comparison share, and the reason a
+    ZIMO-only row carries when that is not ZIMO.
+
+    Three cases, kept apart because only the first is a measurement that the
+    decoder is not a ZIMO: both sides read the same CV8 (that value - ZIMO's
+    catalog when it is 145); one or both sides have no CV8 (`None`, unknown);
+    the two read different CV8s (`None`, and a reason naming both values).
+    """
+    if mine is not None and mine == theirs:
+        return mine, reason_zimo_only_not_zimo(mine)
+    if mine is not None and theirs is not None:
+        return None, reason_zimo_only_disagree(mine, theirs, other)
+    if mine is None and theirs is None:
+        whose = f"the file or {other}"
+    else:
+        whose = "the file" if mine is None else other
+    return None, reason_zimo_only_unknown(whose)
+
+
+def _soft_read(station: Station, cv: int) -> int | None:
+    """One live CV whose silence or failure is `None` - unknown - and never
+    this command's error."""
+    try:
+        return station.cv_read(cv, address=None, mode=ProgMode.SERVICE).value
+    except RailctlError:
+        return None
+
+
+def recorded_manufacturer(document: BackupDocument) -> int | None:
+    """The file's `decoder.manufacturer_id`, or `None` when the file has none -
+    a CV8 that did not answer at backup time leaves the manufacturer unknown,
+    and unknown is not "not ZIMO"; `catalog_for` treats it as neither."""
+    value = document.decoder.get("manufacturer_id")
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 def _plan(
@@ -384,21 +473,31 @@ def _plan(
     caps: Capabilities,
     catalog: Mapping[int, CatalogEntry],
     page: CvPage,
+    manufacturer: int | None,
+    withheld_reason: str,
 ) -> DiffResult:
     """The one call both forms make. `plan_restore` raises
     `AddressSetIncompleteError` (9) and `CvOutOfRangeError` (15) on its own, and
     both are answers about the FILE that hold whether or not anyone restores
     it, so this command lets them out rather than reporting a comparison it
-    could only half make."""
+    could only half make.
+
+    `catalog` is the whole catalog; the view that applies to `manufacturer`
+    is taken here, so a ZIMO-only row of a foreign or unidentified decoder is
+    reported as not compared rather than compared under ZIMO's name, with
+    `withheld_reason` (from `agreed_manufacturer`) saying which case it was."""
     invocation = comparison.invocation
+    zimo = is_zimo(manufacturer)
     rows = plan_restore(
         comparison.document.cvs,
         live,
-        catalog,
+        catalog_for(catalog, manufacturer),
         caps,
         with_address=invocation.with_address,
         merge_cv29=invocation.merge_cv29,
         include_sweep=invocation.include_sweep,
+        zimo_only=frozenset() if zimo else zimo_specific_cvs(catalog),
+        zimo_only_reason=withheld_reason,
     )
     return DiffResult(comparison=comparison, page=page, rows=tuple(rows))
 
