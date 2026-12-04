@@ -189,13 +189,23 @@ All notable changes to this project are documented in this file. The format foll
   - The read is asked again, up to 3 times in service mode, each in its own session after
     the session gap. Every repeat is reported: warning (and ndjson `event`)
     **`backup.singleton_retried`** with `details: {cv, attempts, answered}`; the ndjson
-    `cv` line and the human row carry the attempt count for that row.
+    `cv` line and the human row carry the attempt count for that row. The warning is also
+    in the error envelope of a run that one of these reads then stopped for another reason
+    (`answered: false`). A row's `attempts` is the number of read attempts the station
+    layer reports, as it already was for every other row: service sessions on the
+    programming track, the POM read's own attempts on the main track.
   - A read that never answers is a `no_response` row with no value, and the run goes on.
     The file is incomplete (exit 9, `backup_incomplete`), as with any other hole.
   - **The index page is unknown when CV31 or CV32 stayed silent** - not assumed to be
     the default page. The planned CVs in 257..512 are not read (rows `skipped`, with the
     reason), the neutral-page check is not run on half a pair, and the warning is
-    **`backup.index_page_unknown`** with `details: {cv31, cv32, not_read}`.
+    **`backup.index_page_unknown`** with `details: {cv31, cv32, not_read}`. `not_read`
+    lists exactly the rows skipped for the page; a CV the mode could not reach anyway
+    keeps that reason on its row and is not counted. A `--page` given on such a run is
+    neither checked nor used, and the warning says so (`details.declared`, present only
+    then).
+  - A file with `"page_known": false` reads back whatever the selector that did answer
+    read; the reader no longer compares that row against the placeholder pair.
   - **Backup file: new optional top-level key `"page_known": false`**, written only in
     that case (absent means known, as in every file written before). `page` keeps its
     type and is then a placeholder `[0, 0]`, not a measurement. `restore` skips its page

@@ -31,9 +31,10 @@ from railctl.errors import (
     NO_ACK_SOURCE_STATION,
     DecoderNoAckError,
     DecoderNotRespondingError,
+    StationBusyError,
     UnsupportedCommandError,
 )
-from railctl.exit_codes import DOMAIN_FAILURE_EXIT_CODE
+from railctl.exit_codes import DOMAIN_FAILURE_EXIT_CODE, RETRYABLE_EXIT_CODE
 from railctl.station import ProgMode
 from railctl.station.types import INDEXED_CV_RANGE
 from tests.cli import test_backup as backup_tests
@@ -165,6 +166,26 @@ def test_a_main_track_backup_does_not_stack_a_second_retry_on_pom(monkeypatch, t
     assert _warnings(result, RETRIED) == []
 
 
+def test_a_pom_rows_attempt_count_is_the_station_layers_own(monkeypatch, tmp_path):
+    """`attempts` on a row is "read attempts the station layer reports" - what
+    `record_for` has always put on a batch row - not "times backup asked".
+    Over POM backup asks once and the three are the POM read's own."""
+    backup_tests._install(
+        monkeypatch,
+        backup_tests.FakeBackupStation(
+            capabilities=backup_tests.POM_YES_CAPS, read_errors={8: _no_ack(8, attempts=3)}
+        ),
+    )
+    out = tmp_path / "backup.json"
+    result = runner.invoke(
+        app, ["backup", "--address", "3", "--out", str(out), "--mode", "pom", "--format", "ndjson"]
+    )
+    lines = backup_tests._ndjson_lines(result.stdout)
+    (row,) = [line for line in lines if line.get("type") == "cv" and line["cv"] == 8]
+    assert row["attempts"] == 3
+    assert [line for line in lines if line.get("name") == RETRIED] == []
+
+
 def test_ndjson_shows_the_attempts_on_the_row_and_the_retry_as_an_event(monkeypatch, tmp_path):
     backup_tests._install(
         monkeypatch, ScriptedStation(singleton_script={29: [_no_ack(29), _no_ack(29)]})
@@ -190,6 +211,18 @@ def test_the_human_row_says_how_many_attempts_stand_behind_it(monkeypatch, tmp_p
     (line,) = [line for line in result.stdout.splitlines() if line.startswith("CV32 ")]
     assert line.endswith("[2 attempts]")
     assert f"warning: {RETRIED}" in result.stdout
+
+
+def test_the_human_row_of_a_cv_that_never_answered_carries_the_count_too(monkeypatch, tmp_path):
+    """The central case: the row is a hole, and how hard it was looked for is
+    part of what the hole means. Only the ok row used to be pinned."""
+    backup_tests._install(monkeypatch, backup_tests.FakeBackupStation(read_errors={8: _no_ack(8)}))
+    out = tmp_path / "backup.json"
+    result = runner.invoke(app, ["backup", "--address", "3", "--out", str(out)])
+    assert result.exit_code == DOMAIN_FAILURE_EXIT_CODE
+    (line,) = [line for line in result.stdout.splitlines() if line.startswith("CV8 ")]
+    assert ": no_response (" in line
+    assert line.endswith(f"[{SINGLETON_READS} attempts]")
 
 
 # -- what is still an abort -----------------------------------------------------
@@ -233,6 +266,61 @@ def test_a_retry_that_ran_before_the_abort_is_in_the_error_envelope(monkeypatch,
     assert envelope["code"] == "decoder_not_responding"
     assert [w["name"] for w in envelope["warnings"]] == [RETRIED]
     assert envelope["warnings"][0]["details"]["cv"] == 31
+
+
+@pytest.mark.parametrize(
+    ("ending", "code", "exit_code"),
+    [
+        (DecoderNotRespondingError("nothing"), "decoder_not_responding", DOMAIN_FAILURE_EXIT_CODE),
+        (StationBusyError("busy"), "station_busy", RETRYABLE_EXIT_CODE),
+    ],
+)
+def test_reads_repeated_on_the_cv_that_then_stopped_the_run_are_in_the_envelope(
+    monkeypatch, tmp_path, ending, code, exit_code
+):
+    """CV29: no-ack, no-ack, then something else entirely. The run aborts on
+    the third read - and the two sessions before it must not vanish with it."""
+    fake = backup_tests._install(
+        monkeypatch,
+        ScriptedStation(singleton_script={29: [_no_ack(29), _no_ack(29), ending]}),
+    )
+    result, out = _run_json(tmp_path)
+    assert result.exit_code == exit_code
+    assert _singleton_cvs(fake).count(29) == 3
+    assert not out.exists()
+    envelope = backup_tests._stderr_envelope(result)
+    assert envelope["code"] == code
+    (retried,) = [w for w in envelope["warnings"] if w["name"] == RETRIED]
+    assert retried["details"] == {"cv": 29, "attempts": 3, "answered": False}
+    assert code in retried["message"]
+
+
+def test_the_ndjson_stream_shows_those_repeats_as_well(monkeypatch, tmp_path):
+    backup_tests._install(
+        monkeypatch,
+        ScriptedStation(
+            singleton_script={29: [_no_ack(29), _no_ack(29), DecoderNotRespondingError("nothing")]}
+        ),
+    )
+    out = tmp_path / "backup.json"
+    result = runner.invoke(
+        app, ["backup", "--address", "3", "--out", str(out), "--format", "ndjson"]
+    )
+    lines = backup_tests._ndjson_lines(result.stdout)
+    (event,) = [line for line in lines if line.get("name") == RETRIED]
+    assert event["details"] == {"cv": 29, "attempts": 3, "answered": False}
+    envelope = backup_tests._stderr_envelope(result)
+    assert envelope["code"] == "decoder_not_responding"
+    assert [w["name"] for w in envelope["warnings"]] == [RETRIED]
+
+
+def test_a_first_read_that_stops_the_run_claims_no_retry(monkeypatch, tmp_path):
+    backup_tests._install(
+        monkeypatch,
+        backup_tests.FakeBackupStation(read_errors={29: DecoderNotRespondingError("nothing")}),
+    )
+    result, _ = _run_json(tmp_path)
+    assert backup_tests._stderr_envelope(result)["warnings"] == []
 
 
 # -- the index page -------------------------------------------------------------
@@ -340,7 +428,42 @@ def test_a_declared_page_does_not_stand_in_for_a_measured_one(monkeypatch, tmp_p
     result, out = _run_json(tmp_path, "--page", "0:1")
     assert read_backup(out).page_known is False
     assert _warnings(result, "backup.page_mismatch") == []
-    assert _warnings(result, PAGE_UNKNOWN)
+    (warning,) = _warnings(result, PAGE_UNKNOWN)
+    # Dropping the declared page is right; dropping it without a word was not.
+    assert warning["details"]["declared"] == [0, 1]
+    assert "--page 0:1" in warning["message"]
+    assert "neither checked" in warning["message"]
+
+
+def test_without_a_declared_page_the_warning_mentions_none(monkeypatch, tmp_path):
+    backup_tests._install(
+        monkeypatch, backup_tests.FakeBackupStation(read_errors={31: _no_ack(31)})
+    )
+    result, _ = _run_json(tmp_path)
+    (warning,) = _warnings(result, PAGE_UNKNOWN)
+    assert "declared" not in warning["details"]
+    assert "--page" not in warning["message"]
+
+
+def test_a_cv_out_of_the_modes_reach_keeps_that_reason_on_an_unknown_page(monkeypatch, tmp_path):
+    """Direct opcodes only, so nothing above CV255 is reachable - with or
+    without a page. Those rows say so, and the page warning must not count
+    them as its own: one CV, one reason, on the row and in the warning alike."""
+    backup_tests._install(
+        monkeypatch, backup_tests.FakeBackupStation(read_errors={31: _no_ack(31)})
+    )
+    result, _ = _run_json(tmp_path)
+    rows = _rows(result)
+    indexed = [cv for cv in CURATED if cv in INDEXED_CV_RANGE]
+    assert indexed
+    for cv in indexed:
+        assert rows[cv]["status"] == "skipped"
+        assert "index page" not in rows[cv]["detail"]
+        assert "MAX_CV_DIRECT" in rows[cv]["detail"]
+    (warning,) = _warnings(result, PAGE_UNKNOWN)
+    assert warning["details"]["not_read"] == []
+    assert f"{len(indexed)} more planned CVs" in warning["message"]
+    assert warning["message"].count("0 planned CVs") == 1
 
 
 def test_ndjson_carries_the_page_warning_as_an_event(monkeypatch, tmp_path):
@@ -382,6 +505,18 @@ def test_a_silent_cv29_reads_the_speed_table_too_instead_of_guessing(monkeypatch
     (warning,) = _warnings(result, CV29_UNKNOWN)
     assert warning["details"] == {"speed_table_cvs": SPEED_TABLE_CVS}
     assert read_backup(out).speed_table_included is True
+
+
+def test_a_sweep_with_a_silent_cv29_gets_no_speed_table_warning(monkeypatch, tmp_path):
+    """`--all` reads its whole range whatever CV29 says, so nothing hung on the
+    missing value and there is no decision to report."""
+    backup_tests._install(
+        monkeypatch, backup_tests.FakeBackupStation(read_errors={29: _no_ack(29)})
+    )
+    result, _ = _run_json(tmp_path, "--all", "--yes")
+    assert _rows(result)[29]["status"] == "no_response"
+    assert _warnings(result, CV29_UNKNOWN) == []
+    assert _warnings(result, RETRIED)
 
 
 def test_an_answered_cv29_gets_no_such_warning(monkeypatch, tmp_path):

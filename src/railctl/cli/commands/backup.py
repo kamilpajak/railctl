@@ -694,11 +694,17 @@ class _Context:
 class _LeadingRead:
     """One of the four leading reads, however it ended.
 
-    `sessions` is how many service sessions are known to stand behind it: one
-    per ask, plus whatever the station layer says it already repeated inside
-    an ask (`details.attempts`). A lower bound for a read that ANSWERED - a
-    result carries no count - which is why the station's own
-    `service.session_retried` event is published beside it.
+    `sessions` is how many read attempts are known to stand behind it: one per
+    ask, plus whatever the station layer says it already repeated inside an
+    ask (`details.attempts`). In service mode each of those is a session of
+    its own. Over POM this command asks once and the station layer makes its
+    own attempts inside that one ask, so the count there is the station's
+    (`details.attempts` of the POM read) and no `backup.singleton_retried` is
+    emitted - nothing was asked twice by THIS command. The row's `attempts`
+    therefore means "read attempts the station layer reports", in both modes.
+    A lower bound for a read that ANSWERED - a result carries no count - which
+    is why the station's own `service.session_retried` event is published
+    beside it.
     """
 
     cv: int
@@ -797,8 +803,26 @@ class _Collection:
         self._adopt_manufacturer(manufacturer)
         planned = self._planned_cvs(config_29.value)
         self.planned = tuple(planned)
+        # A sweep asks only for CVs inside its own bound, so nothing is ever
+        # out of range there and `_bound_detail` has nothing to explain; the
+        # curated list is the one that can name a CV the resolved mode cannot
+        # reach.
+        out_of_reach: list[int] = []
+        if self._sweep_to is None:
+            bound = reachable_bound(self.mode, self._station.capabilities)
+            out_of_reach = [cv for cv in planned if cv > bound]
+        # Decided ONCE, here, and used twice below - for the warning and for
+        # the rows - so the two cannot give different reasons for one CV. A CV
+        # this mode could not have reached anyway keeps that reason: it would
+        # still be true on a known page.
+        page_skipped: list[int] = []
         if self.page is None:
-            self._note_unknown_page(selector_31, selector_32, planned)
+            page_skipped = [
+                cv for cv in planned if cv in INDEXED_CV_RANGE and cv not in out_of_reach
+            ]
+            self._note_unknown_page(
+                selector_31, selector_32, page_skipped, also_out_of_reach=out_of_reach
+            )
         if config_29.value is None and self._sweep_to is None:
             self._note_unknown_cv29(planned)
         # For a sweep this is a fact about the RANGE, not about CV29 bit 4:
@@ -813,39 +837,28 @@ class _Collection:
             self._on_start(len(planned), self.mode)
         for read in (selector_31, selector_32, config_29, manufacturer):
             self._record_leading(read)
-        if self._sweep_to is None:
-            # A sweep asks only for CVs inside its own bound, so nothing is
-            # ever out of range there and `_bound_detail` has nothing to
-            # explain; the curated list is the one that can name a CV the
-            # resolved mode cannot reach.
-            bound = reachable_bound(self.mode, self._station.capabilities)
-            for cv in planned:
-                if cv > bound:
-                    self._record(
-                        CvRecord(
-                            cv=cv,
-                            name=self.name_for(cv),
-                            status=ReadStatus.SKIPPED,
-                            detail=_bound_detail(cv, self.mode, self._station.capabilities),
-                        ),
-                        None,
-                    )
-        if self.page is None:
-            # After the bound, so a CV this mode could not have reached anyway
-            # keeps that reason - it would still be true on a known page.
-            for cv in planned:
-                if cv in INDEXED_CV_RANGE and cv not in self.records:
-                    name, source = self.name_source(cv)
-                    self._record(
-                        CvRecord(
-                            cv=cv,
-                            name=name,
-                            status=ReadStatus.SKIPPED,
-                            source=source,
-                            detail=PAGE_UNKNOWN_DETAIL,
-                        ),
-                        None,
-                    )
+        for cv in out_of_reach:
+            self._record(
+                CvRecord(
+                    cv=cv,
+                    name=self.name_for(cv),
+                    status=ReadStatus.SKIPPED,
+                    detail=_bound_detail(cv, self.mode, self._station.capabilities),
+                ),
+                None,
+            )
+        for cv in page_skipped:
+            name, source = self.name_source(cv)
+            self._record(
+                CvRecord(
+                    cv=cv,
+                    name=name,
+                    status=ReadStatus.SKIPPED,
+                    source=source,
+                    detail=PAGE_UNKNOWN_DETAIL,
+                ),
+                None,
+            )
         remaining = [cv for cv in planned if cv not in self.records]
         self._batch([cv for cv in IDENTITY_CVS if cv in remaining])
         self._batch([cv for cv in remaining if cv not in IDENTITY_CVS])
@@ -873,21 +886,55 @@ class _Collection:
             self._on_notice(name, dict(details))
 
     def _note_unknown_page(
-        self, selector_31: _LeadingRead, selector_32: _LeadingRead, planned: list[int]
+        self,
+        selector_31: _LeadingRead,
+        selector_32: _LeadingRead,
+        not_read: list[int],
+        *,
+        also_out_of_reach: list[int],
     ) -> None:
-        not_read = [cv for cv in planned if cv in INDEXED_CV_RANGE]
+        """`not_read` is exactly the rows recorded with `PAGE_UNKNOWN_DETAIL`.
+
+        It used to be every planned CV in 257..512, including the ones the
+        resolved mode cannot reach at all - whose rows say THAT, not this. The
+        warning then counted fourteen CVs as left unread for the page while
+        all fourteen rows gave the mode's bound as the reason.
+        """
         silent = " and ".join(
             f"CV{read.cv}" for read in (selector_31, selector_32) if read.value is None
         )
+        window = f"{INDEXED_CV_RANGE.start}..{INDEXED_CV_RANGE[-1]}"
+        unreachable = sum(1 for cv in also_out_of_reach if cv in INDEXED_CV_RANGE)
+        beyond = (
+            f" ({unreachable} more planned CVs in that window are out of this mode's reach "
+            f"whatever the page, and their rows say so)"
+            if unreachable
+            else ""
+        )
+        details: dict[str, object] = {
+            "cv31": selector_31.value,
+            "cv32": selector_32.value,
+            "not_read": not_read,
+        }
+        declared = ""
+        if self._declared_page is not None:
+            # Refusing to take `--page` for a measurement is the point; saying
+            # nothing about having dropped it was the gap.
+            high, low = self._declared_page
+            details["declared"] = [high, low]
+            declared = (
+                f". --page {high}:{low} was given, and was neither checked against the "
+                f"decoder nor used: a declared page is not a measured one"
+            )
         self._notice(
             PAGE_UNKNOWN_EVENT,
             f"{silent} did not answer, so which CV31/CV32 index page the decoder is on is "
-            f"unknown - not the default page and not another one. The {len(not_read)} "
-            f"planned CVs in {INDEXED_CV_RANGE.start}..{INDEXED_CV_RANGE[-1]} were not read, "
-            f"because the same number names a different register on each page; the file "
-            f'says "page_known": false and its page pair is a placeholder. Back the '
+            f"unknown - not the default page and not another one. {len(not_read)} planned "
+            f"CVs in {window} were not read for that reason, because the same number names "
+            f"a different register on each page{beyond}; the file says "
+            f'"page_known": false and its page pair is a placeholder{declared}. Back the '
             f"decoder up again once both selectors answer",
-            {"cv31": selector_31.value, "cv32": selector_32.value, "not_read": not_read},
+            details,
         )
 
     def _note_unknown_cv29(self, planned: list[int]) -> None:
@@ -1001,25 +1048,42 @@ class _Collection:
                     read = _LeadingRead(cv=cv, result=None, error=exc, sessions=sessions)
             except RailctlError as exc:
                 if not soft:
+                    if asked > 1:
+                        # BEFORE the raise. The run ends here, and the error
+                        # envelope is built from the notices gathered so far:
+                        # said after the loop, as it first was, this one was
+                        # never said at all, and a read that had been asked
+                        # three times aborted looking like one asked once.
+                        self._note_retried(
+                            cv,
+                            sessions + 1,
+                            answered=False,
+                            ending=(
+                                f"the last read failed for a different reason "
+                                f"({type(exc).code}) and stopped the run"
+                            ),
+                        )
                     raise _with_guidance(exc, mode=self.mode) from None
                 read = _LeadingRead(cv=cv, result=None, error=exc, sessions=sessions + 1)
             else:
                 read = _LeadingRead(cv=cv, result=result, error=None, sessions=sessions + 1)
         if asked > 1:
-            answered = read.result is not None
-            ending = (
-                "it answered on the last one"
-                if answered
-                else "it never answered, and is recorded as no_response"
-            )
-            self._notice(
-                SINGLETON_RETRIED_EVENT,
-                f"CV{cv} was not acknowledged and was read again, each time in a new "
-                f"service session after the session gap - {read.sessions} sessions in "
-                f"all; {ending}",
-                {"cv": cv, "attempts": read.sessions, "answered": answered},
-            )
+            if read.result is not None:
+                ending = "it answered on the last one"
+            elif isinstance(read.error, DecoderNoAckError):
+                ending = "it never answered, and is recorded as no_response"
+            else:
+                ending = "the last read failed for a different reason, and the row records it"
+            self._note_retried(cv, read.sessions, answered=read.result is not None, ending=ending)
         return read
+
+    def _note_retried(self, cv: int, sessions: int, *, answered: bool, ending: str) -> None:
+        self._notice(
+            SINGLETON_RETRIED_EVENT,
+            f"CV{cv} was not acknowledged and was read again, each time in a new "
+            f"service session after the session gap - {sessions} sessions in all; {ending}",
+            {"cv": cv, "attempts": sessions, "answered": answered},
+        )
 
     def _record_leading(self, read: _LeadingRead) -> None:
         # Named here, after CV8 was adopted, so the row carries the name the
