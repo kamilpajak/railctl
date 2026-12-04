@@ -110,6 +110,27 @@ def test_a_confirmed_single_read_is_read_spacer_read_in_one_session(bench_factor
     assert bench.transport.script_pending == []
 
 
+def test_a_confirmed_read_reports_the_time_of_both_of_its_reads(bench_factory, monkeypatch):
+    """`elapsed` on a confirmed result is the two reads of THAT CV. Reporting
+    the first read alone would publish half the cost of what was measured;
+    the spacer's time belongs to another CV and is not added."""
+    bench = _bench(bench_factory, confirmation=True)
+    _script_session(bench, [29, 8, 29])
+    took = [1.5, 9.0, 2.25]
+    values = [14, 145, 14]
+
+    def slow_await_result(matcher, **kwargs):
+        bench.clock.sleep(took.pop(0))
+        return CvValue(raw_cv=matcher.cv, value=values.pop(0), ident=0x14, z21_form=True)
+
+    monkeypatch.setattr(bench.station.programmer, "await_result", slow_await_result)
+
+    result = bench.station.programmer.service_read(29)
+
+    assert result.confirmed is True
+    assert result.elapsed == pytest.approx(1.5 + 2.25, abs=0.2)
+
+
 def test_confirming_cv8_itself_uses_cv7_as_the_spacer(bench_factory, monkeypatch):
     bench = _bench(bench_factory, confirmation=True)
     _script_session(bench, [8, 7, 8])
@@ -283,6 +304,31 @@ def test_a_short_in_the_first_pass_ends_the_batch_and_names_what_it_cost(
     }
     assert isinstance(outcomes[1].error, ShortCircuitError)
     assert outcomes[2].result is None and outcomes[2].error is None
+    assert bench.transport.script_pending == []
+
+
+def test_a_short_in_the_second_pass_ends_the_batch_there(bench_factory, monkeypatch):
+    """The same rule one pass later. CV7 was confirmed, CV8's confirming read
+    met a short, and CV250 - read once, in the first pass - is `batch_ended`:
+    measured once, never confirmed. The script holds no second CV250
+    telegram, so a confirming read sent onto the shorted track fails here."""
+    bench = _bench(bench_factory, confirmation=True)
+    _script_session(bench, [7, 8, 250, 7, 8])
+    _answer(bench, monkeypatch, [5, 145, 6, 5, ShortCircuit()])
+
+    outcomes = bench.station.programmer.service_read_many([7, 8, 250])
+
+    assert outcomes[0].result.value == 5
+    assert outcomes[0].result.confirmed is True
+    assert outcomes[1].result is None
+    assert isinstance(outcomes[1].error, ShortCircuitError)
+    assert outcomes[2].result is None
+    assert isinstance(outcomes[2].error, CvReadUnconfirmedError)
+    assert outcomes[2].error.details == {
+        "reads": [6, None],
+        "reason": REASON_BATCH_ENDED,
+        "batch_error": ShortCircuitError.code,
+    }
     assert bench.transport.script_pending == []
 
 

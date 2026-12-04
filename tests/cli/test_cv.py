@@ -2108,6 +2108,27 @@ def test_the_sweep_gate_counts_two_reads_per_cv_when_confirming(monkeypatch):
     body = _stderr_envelope(result)
     assert body["code"] == "confirmation_required"
     assert ["railctl", "cv", "read", "1-18", "--confirm-reads", "--yes"] in body["suggestions"]
+    # The question states the time of the run it gates: 18 CVs x 2 reads x
+    # 1.7 s = 61 s. Counting one read per CV would say 30 s for a run that
+    # takes twice that - and the question says why it is doubled.
+    assert "reading 18 CVs takes roughly 61 s" in body["message"]
+    assert "measured, two reads per CV with --confirm-reads; POM is slower" in body["message"]
+
+
+def test_the_sweep_gate_estimate_is_one_read_per_cv_without_confirm_reads(monkeypatch):
+    """The other side of the same sentence: 36 CVs read once is the same 61 s,
+    and the question must not claim two reads per CV for a run that makes one."""
+
+    def explode(*_a, **_k):
+        raise AssertionError("the station must not be opened for a refused sweep")
+
+    monkeypatch.setattr(Station, "open", staticmethod(explode))
+    result = runner.invoke(app, ["cv", "read", "1-36", "--non-interactive", "--format", "json"])
+    assert result.exit_code == USAGE_EXIT_CODE
+    message = _stderr_envelope(result)["message"]
+    assert "reading 36 CVs takes roughly 61 s" in message
+    assert "measured; POM is slower" in message
+    assert "two reads per CV" not in message
 
 
 def test_the_page_refusal_keeps_confirm_reads_in_its_suggestion(monkeypatch):
