@@ -15,7 +15,7 @@ on the decoder that answered. An NMRA-standard entry is named on any decoder;
 a ZIMO-specific one only when CV8 reads 145, so a read that asks for one also
 reads CV8 (once, after the batch, unless CV8 was asked for anyway). Another
 make, or a CV8 that did not answer, leaves those rows unnamed and says why in
-`cv.zimo_names_withheld`; the result carries `manufacturer_id` and `profile`
+`cv.vendor_names_withheld`; the result carries `manufacturer_id` and `profile`
 (`"zimo-ms-mx"` / `"nmra"` / `null`), the name of the catalog profile that was
 applied rather than a yes/no about one make.
 
@@ -150,7 +150,7 @@ _CV_READ_META = command_meta("cv read")
 
 #: The warning a `cv read` carries when a requested CV's catalog name is
 #: ZIMO's alone and CV8 did not say ZIMO - another make, or no answer.
-WARNING_ZIMO_NAMES_WITHHELD: Final[str] = "cv.zimo_names_withheld"
+WARNING_VENDOR_NAMES_WITHHELD: Final[str] = "cv.vendor_names_withheld"
 _CV_WRITE_META = command_meta("cv write")
 
 # Read off the metadata rows, never retyped - the manifest says what a command
@@ -418,7 +418,7 @@ def _manufacturer_for(
     requested CVs is used as read; otherwise it is read once more, after the
     batch. Its silence or failure is not this command's failure - the rows
     asked for stand - it only leaves the maker unknown, and an unknown maker
-    gets no ZIMO names (the `cv.zimo_names_withheld` warning says so).
+    gets no ZIMO names (the `cv.vendor_names_withheld` warning says so).
     """
     asked = by_cv.get(MANUFACTURER_CV)
     if asked is not None:
@@ -497,7 +497,7 @@ def _refuse_outside_zimo_bound(
 def _warn_zimo_write_unnamed(
     outcome: CommandResult, entry: CatalogEntry, *, manufacturer_id: int | None, main: bool
 ) -> None:
-    """The `cv.zimo_names_withheld` a written ZIMO-specific CV carries when
+    """The `cv.vendor_names_withheld` a written ZIMO-specific CV carries when
     CV8 did not say ZIMO: no name, and which of the two cases it was."""
     if manufacturer_id is not None:
         why = (
@@ -515,7 +515,7 @@ def _warn_zimo_write_unnamed(
             f"ZIMO's {entry.min}..{entry.max} bound was applied and its name was not"
         )
     outcome.warn(
-        WARNING_ZIMO_NAMES_WITHHELD,
+        WARNING_VENDOR_NAMES_WITHHELD,
         f"CV{entry.num}: the catalog names this CV by ZIMO's meaning only, and {why}",
         cvs=[entry.num],
         manufacturer_id=manufacturer_id,
@@ -797,7 +797,7 @@ def build_cv_read(
         else:
             why = f"CV8 reads {manufacturer_id}, not ZIMO's {ZIMO_MANUFACTURER_ID}"
         result.warn(
-            WARNING_ZIMO_NAMES_WITHHELD,
+            WARNING_VENDOR_NAMES_WITHHELD,
             f"{listed}: the catalog names {'these' if len(withheld) > 1 else 'this'} by "
             f"ZIMO's meaning only, and {why}; shown unnamed rather than under a meaning "
             f"that may not hold on this decoder",

@@ -1235,7 +1235,7 @@ def _mismatch_details(collection: _Collection) -> dict[str, object]:
 
 #: Said when the run's decoder is not known to be a ZIMO, so some of the
 #: catalog was not applied - one name on both channels, like the page mismatch.
-_ZIMO_WITHHELD_EVENT: Final[str] = "backup.zimo_catalog_withheld"
+_VENDOR_WITHHELD_EVENT: Final[str] = "backup.vendor_catalog_withheld"
 
 
 def zimo_withheld_report(collection: _Collection) -> tuple[str, dict[str, object]] | None:
@@ -1327,7 +1327,7 @@ def _work(
             outcome.warn(_SWEEP_UNEXERCISED_EVENT, message, **details)
         withheld = None if collection is None else zimo_withheld_report(collection)
         if withheld is not None:
-            outcome.warn(_ZIMO_WITHHELD_EVENT, withheld[0], **withheld[1])
+            outcome.warn(_VENDOR_WITHHELD_EVENT, withheld[0], **withheld[1])
         events.attach_to(outcome)
         outcome.link = link_info(station, settings)
         outcome.station = station_info(station)
@@ -1536,7 +1536,7 @@ def _run_ndjson(
             stream.event("event", name=_PAGE_MISMATCH_EVENT, details=_mismatch_details(collection))
         withheld = None if collection is None else zimo_withheld_report(collection)
         if withheld is not None:
-            stream.event("event", name=_ZIMO_WITHHELD_EVENT, details=withheld[1])
+            stream.event("event", name=_VENDOR_WITHHELD_EVENT, details=withheld[1])
         require_complete(backup_run.document, plan.path)
     except KeyboardInterrupt:
         # An interrupt the collection never saw - during open or the POM

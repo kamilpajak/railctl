@@ -62,11 +62,11 @@ All notable changes to this project are documented in this file. The format foll
     decoder's profile defines no serial to read). A caller that read the warning as "the
     file lacks a serial" should read `reason`.
   - `cv read`: the result has new keys `manufacturer_id` and `profile`, and a new warning
-    `cv.zimo_names_withheld` (`details.cvs`, `manufacturer_id`, `profile`). `cv write`
+    `cv.vendor_names_withheld` (`details.cvs`, `manufacturer_id`, `profile`). `cv write`
     carries the same warning when a ZIMO-specific CV was written unnamed, and its
     `cv_out_of_range` for a ZIMO-specific CV adds `details.manufacturer_id` and
     `details.profile`.
-  - `backup`: a new warning (and ndjson `event`) `backup.zimo_catalog_withheld`, with
+  - `backup`: a new warning (and ndjson `event`) `backup.vendor_catalog_withheld`, with
     `details.manufacturer_id`, `profile` and `cvs`. A non-ZIMO file's `decoder` block
     leaves out `decoder_type` and `serial_bytes`.
   - `backup`: **`catalog.family` in the file records the profile that named its rows** -
