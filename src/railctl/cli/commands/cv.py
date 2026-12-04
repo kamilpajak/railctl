@@ -226,7 +226,12 @@ _CONFIRM_REASONS: Final[dict[int, str]] = {
     29: "the configuration register - address mode, direction and RailCom hang on its bits",
     31: "an index-page selector - later indexed CV reads and writes land where it points",
     32: "an index-page selector - later indexed CV reads and writes land where it points",
-    144: "the ZIMO MX programming lock (a confirmation-jingle setting on MS decoders)",
+    # Asked before CV8 is read, of whatever decoder is there - so it says whose
+    # meaning this is instead of stating ZIMO's as the decoder's.
+    144: (
+        "on a ZIMO the MX programming lock (a confirmation-jingle setting on MS decoders), "
+        "and on another make whatever that maker assigns it"
+    ),
 }
 
 #: Printed once, on stderr, by every programming-track command (design L2).
@@ -242,7 +247,8 @@ SILENCE_GUIDANCE: Final[str] = (
     "an empty or badly contacted programming track is far more likely than a decoder "
     "that is not answering - check the locomotive is standing on the programming track "
     "and its wheels make contact, and only then suspect the decoder; `railctl cv read 8` "
-    "is the placement test, because a ZIMO decoder answers 145"
+    "is the placement test, because every decoder answers it with its manufacturer ID "
+    "(145 on a ZIMO)"
 )
 
 STATUS_OK: Final[str] = "ok"

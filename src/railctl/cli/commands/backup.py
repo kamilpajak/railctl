@@ -902,7 +902,7 @@ def _decoder_block(records: Mapping[int, CvRecord]) -> dict[str, object]:
 
     `decoder_type` and `serial_bytes` are ZIMO's meanings of CV250-253 and are
     written only for a decoder whose CV8 read 145. Another maker's CV250-253
-    are settings (a PIKO XP5's CV251 is its energy store), and a file that
+    are that maker's own settings, not a type and a serial, and a file that
     called them a type and a serial would hand `restore` an identity gate over
     configuration bytes; an unknown maker's are not known to be either. Both
     stay absent then - the reader already accepts that, it is a v1 file."""

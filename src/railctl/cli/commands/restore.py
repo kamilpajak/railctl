@@ -425,8 +425,8 @@ class IdentityCheck:
     overridden: bool = False
     #: Whether CV8 read 145. Only then are CV250-253 identity at all: on a
     #: ZIMO they are the decoder type and the serial bytes, on another make
-    #: they are ordinary settings (a PIKO XP5's CV251 is its energy store),
-    #: and gating on them would refuse a restore because a setting changed and
+    #: they are that maker's own settings (what a PIKO XP5 keeps in CV251 is
+    #: not established; it is not a serial byte), and gating on them would refuse a restore because a setting changed and
     #: pass one because two decoders happen to share a configuration. Not
     #: three-valued here: the gate reads CV8 or aborts, so it is always known.
     zimo: bool = True

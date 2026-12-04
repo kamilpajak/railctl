@@ -38,6 +38,12 @@ What they say that bears on this design:
 
 **A PIKO overlay remains deferred.** The trigger in "Deferred" is now half met (a manual covering CV7 = 21 exists; it is not yet on disk, and the two agreeing sweep backups do not exist). If the overlay is built, **these documents are its source and JMRI is not** - Decision A point 9 stands, now with something to put in JMRI's place.
 
+### Found by the audit of Decision A point 8
+
+- **CV65 left the `nmra = true` set, which is now 25 blocks.** S-9.2.2 calls CV65 "Kick Start"; on a ZIMO it is the firmware sub-version (MS manual p.30, and `docs/probe-results.md`: CV7 = 5, CV65 = 15 for firmware 5.15), read-only. One entry cannot say both, so it is ZIMO's `decoder_subversion`, `restorable = false`, and another make is shown no name for CV65 - the same treatment as CV10.
+- **Where S-9.2.2 and RCN-225 differ, the entry's comment names the one followed.** CV8's reset by writing 8 is RCN-225's and optional ("may"); CV28's channel bits are RCN-217 / RCN-225's wording; CV9's description claims no encoding (S-9.2.2 recommends a formula, RCN-225 names none).
+- **The descriptions of all `nmra = true` entries are pinned in `tests/cli/test_catalog_by_manufacturer.py`**, because the wording guard only catches a claim that names a maker.
+
 ## Purpose
 
 `railctl` was built against ZIMO decoders. The bench now also holds a PIKO 52388 SM41 with a PIKO SmartDecoder XP5 sound decoder (CV8 = 162, CV7 = 21) and a stay-alive capacitor, whose programming-track ACKs are intermittent. More locomotives of other makes may follow.

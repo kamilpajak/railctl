@@ -1009,9 +1009,8 @@ RESTORE_MERGE_CV29_OPT = Option(
 RESTORE_INCLUDE_SWEEP_OPT = Option(
     name="--include-sweep",
     help=(
-        "also write rows no catalog entry that applies to this decoder names: --all sweep "
-        "rows, and the ZIMO-specific rows (CV250-253 among them) when the decoder is not a "
-        "ZIMO"
+        "also write rows no catalog entry names: --all sweep rows; a decoder that is not "
+        "a ZIMO is refused with or without it"
     ),
     type="boolean",
     default=False,

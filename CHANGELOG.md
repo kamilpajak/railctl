@@ -92,6 +92,20 @@ All notable changes to this project are documented in this file. The format foll
   then `identity.profile` is always `"zimo-ms-mx"` and the `"no_serial_for_profile"`
   reason is not emitted.
 
+- **CV65 is ZIMO's firmware sub-version, not a kick start, and is never restored.** The
+  catalog named it `kick_start` and let `restore` write it. On a ZIMO it is the read-only
+  sub-version (MS manual p.30; the reference decoder reads CV7 = 5, CV65 = 15 for
+  firmware 5.15), so a file taken before a firmware update planned a write the decoder
+  would not keep. It is now `decoder_subversion`, in the `identity` group, skipped by
+  `restore` like CV7, and ZIMO-only: another make's CV65 is shown unnamed.
+
+- **The catalog entries every make is shown say the standard's meaning only.** CV7 is the
+  manufacturer's version number in the manufacturer's encoding, CV8's reset by writing 8
+  is what RCN-225 allows a decoder to do (S-9.2.2 says read-only and no more), CV9 is the
+  PWM period with no encoding claimed, CV22 covers F0 and F9-F12, and CV28's bits are
+  RCN-217's two channels. `cv write 144`'s question and the silent-programming-track
+  guidance no longer state ZIMO's meaning or ZIMO's CV8 value as the decoder's own.
+
 - **An indexed CV written without `--page` is refused before the station opens**, still as
   `index_page_required`, now with a hint that names `--page` and a runnable example, and
   points at `railctl cv read 31 32` to find the live pair first.
@@ -128,10 +142,10 @@ All notable changes to this project are documented in this file. The format foll
 
 - **ZIMO's CV meanings are applied only to a decoder whose CV8 reads 145.** The catalog is
   ZIMO's, and every command used to name, range-check and gate on it whatever the decoder
-  was: on a PIKO SmartDecoder XP5 (CV8 = 162) `cv read 251` printed `serial_byte_1` for the
-  energy-store control, and `restore` gated on CV250-253 as a type and serial when they are
+  was: on a PIKO SmartDecoder XP5 (CV8 = 162) `cv read 251` printed `serial_byte_1` for a
+  CV that is no serial byte there, and `restore` gated on CV250-253 as a type and serial when they are
   that decoder's settings. Catalog entries whose meaning is the NMRA standard's (CV1-9,
-  17-19, 21, 22, 27-29, 31-46, 65, 67-94, 105, 106) apply to every decoder; the rest only
+  17-19, 21, 22, 27-29, 31-46, 67-94, 105, 106) apply to every decoder; the rest only
   to a ZIMO. CV8 is three-valued throughout: 145 is ZIMO, another value is another make,
   and a CV8 that was not read or did not answer is unknown - never reported as either.
   - `cv read` reads CV8 once more when a requested CV is ZIMO-specific (not when only NMRA
@@ -145,10 +159,10 @@ All notable changes to this project are documented in this file. The format foll
   - `backup` reads CV8 before the plan. Another make's backup reads and names the NMRA
     CVs only. An unknown make's curated backup still reads ZIMO's CVs, but records them
     unnamed (`cv0251`, `source: "sweep"`) instead of as named `catalog` rows.
-  - `restore` gates a non-ZIMO decoder on CV8 alone and plans with the NMRA entries only,
-    so an older non-ZIMO file's ZIMO-named rows (CV56, CV250-253, ...) are skipped unless
-    `--include-sweep`, where they used to be written - and are no longer refused or passed
-    on that file's `decoder_type` and `serial_bytes`.
+  - `restore` no longer reads a non-ZIMO decoder's CV250-253 as a type and a serial, so
+    it is neither refused nor passed on an older file's `decoder_type` and `serial_bytes`,
+    and that file's ZIMO-named rows (CV56, CV250-253, ...) are no longer written. Such a
+    decoder is refused outright instead - see "Changed".
   - `diff` withholds ZIMO-only rows unless both sides read 145, and the online form now
     reads live CV8 for that (one more service read), so a ZIMO file compared against
     another make's decoder no longer compares that decoder's CVs under ZIMO's meanings.

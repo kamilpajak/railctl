@@ -22,7 +22,8 @@ capability is the exact failure this project exists to prevent.
 **Which entries apply depends on who made the decoder.** Most of the catalog
 is ZIMO's own meaning of a CV number, and another manufacturer gives the same
 number a different meaning: on a PIKO SmartDecoder XP5 (CV8 = 162) CV251 is
-the energy-store control, not ZIMO's first serial byte. `nmra = true` marks
+not ZIMO's first serial byte (what it is there is not established - JMRI lists
+an energy-store control, PIKO's H0 manual leaves it out). `nmra = true` marks
 the entries whose meaning is the NMRA S-9.2.2 standard's and therefore every
 decoder's; everything else is ZIMO-specific, and that is the default, so an
 entry added without thinking about it is withheld from a foreign decoder

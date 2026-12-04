@@ -6,8 +6,9 @@ pinned here in the three cases CV8 can leave it in:
 * **ZIMO** - CV8 reads 145: the whole catalog, the serial gate, as before;
 * **another make** - CV8 reads something else. The case that found the bug is
   a PIKO SmartDecoder XP5 (CV8 = 162, CV7 = 21), where `cv read 251` printed
-  `serial_byte_1` for what JMRI (xml/decoders/piko/cv251-256_v5.1.xml) and the
-  decoder call the energy-store control. Only the NMRA-standard entries apply;
+  `serial_byte_1` for a CV that is no serial byte there (JMRI's
+  xml/decoders/piko/cv251-256_v5.1.xml lists an energy-store control; PIKO's
+  H0 manual leaves it out). Only the NMRA-standard entries apply;
 * **unknown** - CV8 was not read or did not answer. That is NEITHER of the two
   above, and no test here lets it pass for either: it gets no ZIMO name, and
   the warnings say "unknown", never "not ZIMO".
@@ -43,7 +44,12 @@ from railctl.catalog import (
     profile_id,
     zimo_specific_cvs,
 )
-from railctl.cli.commands.cv import WARNING_ZIMO_NAMES_WITHHELD, _confirm_question
+from railctl.cli._meta import _COMMAND_EXIT_MEANINGS, RESTORE_INCLUDE_SWEEP_OPT
+from railctl.cli.commands.cv import (
+    SILENCE_GUIDANCE,
+    WARNING_ZIMO_NAMES_WITHHELD,
+    _confirm_question,
+)
 from railctl.cli.commands.restore import (
     DEGRADED_NO_SERIAL_FOR_PROFILE,
     REASON_IDENTITY_UNVERIFIABLE,
@@ -74,7 +80,7 @@ PIKO_VERSION = 21
 #: The NMRA S-9.2.2 CVs the shipped catalog curates, written out here rather
 #: than derived from it - the point is to catch an entry flipped either way.
 NMRA_CVS = frozenset(
-    {1, 2, 3, 4, 5, 6, 7, 8, 9, 17, 18, 19, 21, 22, 27, 28, 29, 31, 32, 65, 105, 106}
+    {1, 2, 3, 4, 5, 6, 7, 8, 9, 17, 18, 19, 21, 22, 27, 28, 29, 31, 32, 105, 106}
     | set(range(33, 47))
     | set(range(67, 95))
 )
@@ -108,8 +114,10 @@ def test_exactly_the_nmra_standard_entries_are_marked_nmra():
 
 #: A maker's name, a ZIMO model family (MS, MX, MN, MS450 ...), ZIMO's CV8
 #: value, or ZIMO's HLU - wording that belongs to one make and so may not sit
-#: in an entry every make is shown.
-ONE_MAKES_WORDING = re.compile(r"zimo|piko|esu\b|lenz|\bM[SXN]\d*\b|\b145\b|\bHLU\b", re.IGNORECASE)
+#: in an entry every make is shown. Only the makers' names are matched in any
+#: case: a model family and HLU are written in capitals, and "ms" in lower
+#: case is a unit of time that a standard's description may well use.
+ONE_MAKES_WORDING = re.compile(r"(?i:zimo|piko|esu\b|lenz)|\bM[SXN]\d*\b|\b145\b|\bHLU\b")
 
 #: The only bounds S-9.2.2 itself sets among the curated NMRA CVs: the short
 #: address (1-127) and the long address's high byte (192-231). Written out,
@@ -138,14 +146,73 @@ def test_the_wording_guard_would_catch_what_the_audit_removed():
         "ZIMO extended function-mapping selector",
     ):
         assert ONE_MAKES_WORDING.search(old), old
+    # A slug is lower case, and a maker's name is caught there too.
+    assert ONE_MAKES_WORDING.search("zimo_fn_map_mode")
 
 
-def test_the_two_reworded_entries_say_the_standards_meaning():
-    assert "manufacturer ID" in CATALOG[8].desc
-    assert "channel 2" in CATALOG[28].desc
-    assert "needs value 3" not in CATALOG[28].desc
-    # CV7's encoding is the maker's: a PIKO's 21 is firmware 1.21, not "21".
-    assert "Firmware version" not in CATALOG[7].desc
+@pytest.mark.parametrize(
+    "plain",
+    ["Packet time-out, in units of 8 ms", "kick pulse length in ms", "mx", "mn"],
+)
+def test_the_wording_guard_leaves_a_unit_of_time_alone(plain):
+    # Matched in any case, the model-family branch took "ms" for ZIMO's MS.
+    assert not ONE_MAKES_WORDING.search(plain)
+
+
+#: Every description an `nmra = true` entry shows to every make, written out
+#: and not derived: the wording guard above only catches a claim that NAMES a
+#: maker, and "0 = default" (ZIMO's CV9) names nobody. An edit to any of these
+#: is an edit to what a decoder of another make is told, and has to be made
+#: here as well.
+NMRA_DESCRIPTIONS = {
+    1: "Short DCC address, used when CV29 bit 5 = 0",
+    2: "Starting voltage / lowest motor step",
+    3: "Acceleration rate; higher = slower pickup",
+    4: "Deceleration rate; higher = longer coast",
+    5: "Maximum voltage at top speed step",
+    6: "Mid-point voltage of the 3-point curve",
+    7: (
+        "Manufacturer's version number; what it encodes is the manufacturer's choice. "
+        "Read-only, never restored"
+    ),
+    8: (
+        "NMRA manufacturer ID, read-only. Per RCN-225 a write of 8 may reset the decoder "
+        "to its factory values. Never restored"
+    ),
+    9: "Total PWM period of the motor drive",
+    17: "Long address, high byte",
+    18: "Long address, low byte",
+    19: "Consist address; bit 7 = reversed in consist",
+    21: "Which of F1..F8 follow the consist address",
+    22: "Which of F0 forward, F0 reverse and F9..F12 follow the consist address",
+    27: "Braking on DC / asymmetric DCC (ABC)",
+    28: (
+        "RailCom configuration: bit 0 = channel 1 (address broadcast), "
+        "bit 1 = channel 2 (data, which a POM read is answered in)"
+    ),
+    29: "bit0 dir, bit1 28/128, bit2 analog, bit3 RailCom, bit4 speed table, bit5 long address",
+    31: "Indexed page selector, high. Never written",
+    32: "Indexed page selector, low. Never written",
+    33: "Output mapping for F0 forward",
+    34: "Output mapping for F0 reverse",
+    **{cv: f"Output mapping for F{cv - 34}" for cv in range(35, 47)},
+    **dict.fromkeys(range(67, 95), "28-point table"),
+    105: "Free user identification byte 1",
+    106: "Free user identification byte 2",
+}
+
+
+def test_every_nmra_description_is_the_one_written_out_here():
+    assert {num: entry.desc for num, entry in CATALOG.items() if entry.nmra} == NMRA_DESCRIPTIONS
+
+
+def test_cv65_is_zimos_sub_version_and_no_other_makes_kick_start():
+    # S-9.2.2 calls CV65 "Kick Start"; on the reference ZIMO it read 15, the
+    # sub-version of firmware 5.15 (docs/probe-results.md), and is read-only.
+    entry = CATALOG[65]
+    assert (entry.slug, entry.nmra, entry.restorable) == ("decoder_subversion", False, False)
+    assert 65 in zimo_specific_cvs(CATALOG)
+    assert 65 not in catalog_for(CATALOG, PIKO)
 
 
 def test_the_only_bounds_on_nmra_entries_are_the_standards_own():
@@ -162,6 +229,28 @@ def test_the_confirmation_for_an_nmra_cv_names_no_make(cv):
     # The question is asked before CV8 is read, of whatever decoder is there;
     # CV31/CV32 are S-9.2.2's index selectors, not ZIMO's.
     assert not ONE_MAKES_WORDING.search(_confirm_question(cv, 0))
+
+
+def test_the_confirmation_for_cv144_says_whose_meaning_it_states():
+    # Asked before CV8 is read: ZIMO's lock is ZIMO's, not this decoder's.
+    question = _confirm_question(144, 0)
+    assert "on a ZIMO the MX programming lock" in question
+    assert "on another make whatever that maker assigns it" in question
+
+
+def test_the_silence_guidance_expects_no_one_makes_answer_from_cv8():
+    # A PIKO answers 162: "a ZIMO decoder answers 145" told its owner to
+    # expect a value the decoder on the track will never give.
+    assert "every decoder answers it with its manufacturer ID" in SILENCE_GUIDANCE
+    assert "(145 on a ZIMO)" in SILENCE_GUIDANCE
+
+
+def test_restores_include_sweep_help_promises_nothing_the_refusal_forbids():
+    # `refuse_unverifiable` stops a decoder that is not a ZIMO before any plan
+    # exists, so the flag cannot write "ZIMO-specific rows" onto one.
+    text = RESTORE_INCLUDE_SWEEP_OPT.help
+    assert "ZIMO-specific" not in text and "CV250" not in text
+    assert "not a ZIMO is refused" in text
 
 
 def test_the_serial_and_type_cvs_are_zimo_specific():
@@ -574,7 +663,7 @@ def _old_piko_file(tmp_path):
 
 
 def _piko_station(**values: int):
-    # The energy store was changed since the backup: CV251 reads 140, not 132.
+    # A setting was changed since the backup: CV251 reads 140, not 132.
     return restore_tests.FakeRestoreStation(
         values={8: PIKO, 250: 0, 251: 140, 252: 50, 253: 7, **values}
     )
@@ -606,6 +695,10 @@ def test_a_restore_onto_another_make_is_refused_and_says_why(monkeypatch, tmp_pa
     report = _refusal(restore_tests.invoke(_piko_restore_file(tmp_path), "--yes"))
     assert report["details"] == UNVERIFIABLE
     assert REASON_IDENTITY_UNVERIFIABLE == "identity_unverifiable"
+    # `railctl schema` is where a caller learns the reason exists.
+    assert (
+        REASON_IDENTITY_UNVERIFIABLE in _COMMAND_EXIT_MEANINGS["restore"][DOMAIN_FAILURE_EXIT_CODE]
+    )
     # Refused on CV8 alone: nothing else was read, and nothing was written.
     assert fake.reads == [8]
     assert fake.writes == []

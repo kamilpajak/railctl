@@ -49,7 +49,7 @@ UNMEASURED = Capabilities.unknown("serial:test:3")
 
 #: The set the design names, written out here and only here. The production
 #: side derives it from the catalog; this is the other end of that pin.
-DESIGN_NEVER_WRITE = frozenset({7, 8, 31, 32, 250, 251, 252, 253})
+DESIGN_NEVER_WRITE = frozenset({7, 8, 31, 32, 65, 250, 251, 252, 253})
 
 CV1, CV3, CV17, CV18, CV28, CV29, CV56, CV144 = 1, 3, 17, 18, 28, 29, 56, 144
 
@@ -279,8 +279,9 @@ def test_the_address_set_is_the_four_cvs_that_decide_an_address():
 
 
 def test_the_never_write_set_is_exactly_the_catalogs_unrestorable_entries():
-    """The design names eight CVs; the catalog marks eight `restorable =
-    false`. This is the assertion that keeps them the same eight."""
+    """The design names eight CVs and the 2026-12-04 audit added CV65 (ZIMO's
+    read-only firmware sub-version); the catalog marks the same nine
+    `restorable = false`. This is the assertion that keeps them the same."""
     assert never_write_cvs(CATALOG) == DESIGN_NEVER_WRITE
 
 
