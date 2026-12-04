@@ -2901,7 +2901,7 @@ program's version was not recorded.
 
 PIKO 4 of 8, ZIMO 4 of 4. The ZIMO values match every earlier read in this file (`CV7=5`,
 `CV8=145`). The PIKO locomotive crept forward a fraction of a millimetre per read, always the same
-way, in this tool as it had under railctl (owner-observed). Whether the ZIMO moved was not asked.
+way, in this tool as it had under railctl (owner-observed). The ZIMO did not move (owner, when asked afterwards).
 
 Three things follow from the table and nothing more:
 
