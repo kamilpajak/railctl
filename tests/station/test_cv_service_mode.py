@@ -503,8 +503,13 @@ def test_a_timed_out_result_that_saw_a_no_ack_raises_decoder_no_ack(bench_factor
         lambda matcher, **kw: TimedOut(polls=6, ready_streak=0, saw_no_ack=True),
     )
 
-    with pytest.raises(DecoderNoAckError):
+    with pytest.raises(DecoderNoAckError) as caught:
         bench.station.programmer.service_read(8)
+    # `saw_no_ack` records a PARSED `61 13`, so this is the station's own. The
+    # real wait loop returns the `NoAck` itself the moment it sees one and no
+    # longer produces this shape; the branch is kept for a wait loop that may,
+    # and while it is kept its label is pinned.
+    assert caught.value.details["no_ack_source"] == "station"
 
 
 def test_a_timed_out_result_with_nothing_seen_raises_decoder_not_responding(

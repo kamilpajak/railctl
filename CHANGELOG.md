@@ -15,7 +15,8 @@ All notable changes to this project are documented in this file. The format foll
   including when no `61 13` had been on the wire. The code string is unchanged, and neither
   value is a negative answer: both stay `no_response` in a backup and `unknown` in the
   doctor, whose D4-D6 text no longer says the decoder "answered 61 13" for the inferred
-  kind. The inferred error also carries `details.ready_streak`. `railctl schema` lists the
+  kind (and D4 says "was not recorded" for an error that carries no source, rather than
+  calling it inferred). The inferred error also carries `details.ready_streak`. `railctl schema` lists the
   field and both values on the `decoder_no_ack` row, under a new optional `details` key
   that only rows with a documented field carry.
 
@@ -90,7 +91,26 @@ All notable changes to this project are documented in this file. The format foll
   already ran" is gone from the fixed text: it was printed on failures no retry had been
   run for. When the first-session retry did run and failed too, the error says so -
   `details.attempts: 2`, a sentence appended to the hint, and the
-  `service.session_retried` warning in the envelope.
+  `service.session_retried` warning in the envelope - and the hint then leaves "a session
+  opened too soon" off its list, since that gap was just waited out. A read's list also
+  names a CV that never acknowledges a read (CV100 on the reference decoder).
+- **"Try again" has a bound, and the hint states it.** `decoder_no_ack` exits 7 because a
+  rerun usually helps, not because it always will: CV100 never acknowledges, in any
+  session, and one failed attempt cannot tell it from a flaky read. Every
+  no-acknowledgement hint now ends "retry a few times, not without end: a CV that still
+  does not acknowledge is unknown, not absent", and exit code 7's sentence in `--help`
+  and `railctl schema` says the same. `retryable` stays `true` after the programmer's own
+  retry failed (`details.attempts: 2`): on a decoder that acknowledges half its reads two
+  misses in a row is one run in four, and a rerun is still the measured remedy.
+- **A `cv write` whose read-back was not acknowledged says the write went out.** The
+  write was sent (and on the programming track echoed by the station), and only the
+  verification read failed; that used to be published as a plain read failure. The error
+  keeps its code, exit 7 and `no_ack_source`, and gains
+  `details.write: {cv, value, state: "written", verified: null}` - the shape a failed
+  page restore already publishes; `null` because nothing measured a mismatch - and a hint
+  that opens on the write and says not to assume the CV is unchanged. Any other failure
+  of the read-back gets the same `details.write`. A page restore that fails after such a
+  read-back reports that write as `written`, not `failed`.
 
 - **JSON shapes around the decoder's maker (catalog by manufacturer).**
   - The decoder's make is published as **`profile`**: the name of the catalog profile CV8

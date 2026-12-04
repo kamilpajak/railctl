@@ -828,8 +828,11 @@ def test_service_write_raises_decoder_no_ack_when_the_wait_loop_times_out_after_
         lambda *a, **k: TimedOut(polls=190, ready_streak=0, saw_no_ack=True),
     )
     monkeypatch.setattr(programmer, "exit_service_mode", lambda **_: None)
-    with pytest.raises(DecoderNoAckError):
+    with pytest.raises(DecoderNoAckError) as caught:
         programmer.service_write(8, 145, verify=True)
+    # A parsed `61 13` was seen, so the source is the station - see the same
+    # assertion on the read path in test_cv_service_mode.py.
+    assert caught.value.details["no_ack_source"] == "station"
 
 
 def test_service_write_raises_short_circuit_error_on_a_track_short_circuit(

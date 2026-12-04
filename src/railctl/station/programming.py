@@ -174,7 +174,68 @@ SESSION_RETRY_NOTE: Final[str] = (
 )
 
 
-def no_ack_hint(*, answered_in_session: bool, operation: Literal["read", "write"]) -> str:
+#: How far "run it again" goes. `decoder_no_ack` is published retryable because a
+#: rerun is what MOSTLY helps - a session opened too soon, a decoder that
+#: acknowledges half its reads - and not because it always will: CV100 on the
+#: reference decoder answers `61 13` every time, in every session
+#: (docs/probe-results.md, "CV100 does not acknowledge, reproducibly"). Nothing
+#: in one failed attempt tells those apart, so the envelope cannot say "stop";
+#: what it can do is put the bound in words, so a caller that follows "7 means
+#: try again" does not follow it without end. `EXIT_MEANINGS` and the
+#: `railctl schema` row carry the same bound.
+RETRY_BOUND_NOTE: Final[str] = (
+    "retry a few times, not without end: a CV that still does not acknowledge is "
+    "unknown, not absent - some CVs never acknowledge at all"
+)
+
+#: The hint of a verification read-back that was not acknowledged AFTER its
+#: write went out. Without it such a failure is published as a plain read
+#: failure - "running the same command again is safe and is the way to tell
+#: them apart" - with nothing saying a write telegram was sent, on a decoder
+#: that acknowledges about half its reads: a common ending for a verified
+#: write, not a corner. `details.write` carries the same fact for a script.
+_READ_BACK_UNANSWERED: Final[str] = (
+    "but the read-back that would confirm the decoder kept it was not acknowledged, so "
+    "the CV may well hold the new value - do not assume it is unchanged. Why the "
+    "read-back went unanswered is not established (some decoders acknowledge only some "
+    "of the time on this station); running the same command again is safe - it writes "
+    f"the same value and reads it back; {RETRY_BOUND_NOTE}"
+)
+
+
+def _mark_write_unconfirmed(exc: RailctlError, *, cv: int, value: int, echoed: bool) -> None:
+    """Record on a failed verification read-back that its write was already sent.
+
+    `details.write` in the vocabulary `WriteState` already publishes: `written`
+    with `verified: null` - sent and accepted, never read back. NOT `false`:
+    nothing measured a mismatch, and a mismatch is `CvVerifyError`. Any failure
+    of the read-back gets the record, because any of them leaves a sent write
+    behind; only a missing acknowledgement gets the hint rewritten, because that
+    is the one whose own hint describes a read and nothing else.
+
+    `echoed` is whether the station answered the write with its own result
+    (`63 14`, service mode). That shows what the STATION holds, not what the
+    decoder kept, so it is said as exactly that and no more.
+    """
+    exc.details = {
+        **exc.details,
+        "write": {"cv": cv, "value": value, "state": "written", "verified": None},
+    }
+    if isinstance(exc, DecoderNoAckError):
+        sent = (
+            f"CV{cv} = {value} was sent and the station echoed the value"
+            if echoed
+            else f"CV{cv} = {value} was sent"
+        )
+        exc.hint = f"{sent}, {_READ_BACK_UNANSWERED}"
+
+
+def no_ack_hint(
+    *,
+    answered_in_session: bool,
+    operation: Literal["read", "write"],
+    gap_waited: bool = False,
+) -> str:
     """What to tell an operator whose CV was not acknowledged.
 
     It names what is established and nothing else. The cause of a missing
@@ -207,6 +268,14 @@ def no_ack_hint(*, answered_in_session: bool, operation: Literal["read", "write"
     changes: a decoder that answers and then stops answering when the session
     is reopened is the measured behaviour issue #22 is about, so an earlier
     session's success is not evidence about this one.
+
+    `gap_waited` is `_retry_once_for_unknown_gap`'s, after its second attempt:
+    the session gap was waited out in full before that attempt, so "a session
+    opened too soon" is no longer a candidate and is left off the list. The
+    hint used to keep it and then append a sentence saying exactly that cause
+    had just been waited out - one string contradicting itself.
+
+    Every variant ends on `RETRY_BOUND_NOTE`: "again" is advice with a bound.
     """
     if operation == "write":
         again = (
@@ -216,6 +285,7 @@ def no_ack_hint(*, answered_in_session: bool, operation: Literal["read", "write"
         )
     else:
         again = "running the same command again is safe and is the way to tell them apart"
+    again = f"{again}; {RETRY_BOUND_NOTE}"
     if answered_in_session:
         return (
             "another CV answered inside this same service session, so the wheel contact "
@@ -224,11 +294,19 @@ def no_ack_hint(*, answered_in_session: bool, operation: Literal["read", "write"
             "than a stored value and never acknowledge a read, and some decoders "
             f"acknowledge only some of the time on this station; {again}"
         )
+    candidates = [
+        "a decoder that acknowledges only some of the time on this station",
+        "the wheels not making contact with the programming track",
+    ]
+    if operation == "read":
+        # Measured: CV100 on the reference decoder, alone in its session, twice.
+        candidates.insert(1, "a CV that holds a live measurement and never acknowledges a read")
+    if not gap_waited:
+        candidates.insert(0, "a session opened too soon after the previous one closed")
+    listed = f"{', '.join(candidates[:-1])}, or {candidates[-1]}"
     return (
-        "the decoder did not acknowledge, and the cause is not established: a session "
-        "opened too soon after the previous one closed, a decoder that acknowledges only "
-        "some of the time on this station, or the wheels not making contact with the "
-        f"programming track all look the same from here; {again}"
+        f"the decoder did not acknowledge, and the cause is not established: {listed} "
+        f"all look the same from here; {again}"
     )
 
 
@@ -455,7 +533,9 @@ class CvProgrammer:
         # one shared fact - see `no_ack_hint`.
         self._session_answered = False
 
-    def _retry_once_for_unknown_gap(self, attempt: Callable[[], _T]) -> _T:
+    def _retry_once_for_unknown_gap(
+        self, attempt: Callable[[], _T], *, operation: Literal["read", "write"]
+    ) -> _T:
         """Run `attempt`; on a first-session `61 13` with unknown history, retry once.
 
         A session opened within ~1.5-1.75 s of the previous one closing fails
@@ -510,9 +590,12 @@ class CvProgrammer:
             # is the count of SESSIONS behind this error, which is what a caller
             # layering its own retry on top needs to add up honestly.
             second.details = {**second.details, "attempts": 2}
-            second.hint = (
-                f"{second.hint}; {SESSION_RETRY_NOTE}" if second.hint else SESSION_RETRY_NOTE
-            )
+            # Rebuilt, not appended to: the hint the attempt composed still lists
+            # "a session opened too soon" as a candidate, and this attempt ran
+            # after the whole gap. `answered_in_session=False` because each
+            # attempt here is a session of its own holding this one operation.
+            waited = no_ack_hint(answered_in_session=False, operation=operation, gap_waited=True)
+            second.hint = f"{waited}; {SESSION_RETRY_NOTE}"
             raise
 
     def _await_session_gap(self) -> None:
@@ -1099,7 +1182,7 @@ class CvProgrammer:
                     restore_power=before.track_power, restore_hold=before.emergency_stop
                 )
 
-        return self._retry_once_for_unknown_gap(attempt)
+        return self._retry_once_for_unknown_gap(attempt, operation="read")
 
     def service_read_many(
         self,
@@ -1504,8 +1587,18 @@ class CvProgrammer:
             written = self.service_write(cv, value, verify=verify, page=page)
         except BaseException as exc:
             code = exc.code if isinstance(exc, RailctlError) else AbortedError.code
+            # A read-back that failed after the write went out already says so
+            # on the error (`_mark_write_unconfirmed`); calling that write
+            # `failed` here would contradict it in the one envelope that
+            # replaces it, should the restore fail too.
+            recorded = exc.details.get("write") if isinstance(exc, RailctlError) else None
             restored = self._restore_page(
-                found, write={"cv": cv, "value": value, "state": state, "error": code}
+                found,
+                write=(
+                    {**recorded, "error": code}
+                    if isinstance(recorded, dict)
+                    else {"cv": cv, "value": value, "state": state, "error": code}
+                ),
             )
             if isinstance(exc, RailctlError):
                 exc.details = {
@@ -2271,16 +2364,22 @@ class CvProgrammer:
                 verified=None,
                 elapsed=self._station.now() - started,
             )
-        read = self.cv_read(cv, address=address, mode=ProgMode.POM, page=page)
-        if read.value != value:
-            self._station.pause(self._station.timing.pom_write_settle)
+        try:
             read = self.cv_read(cv, address=address, mode=ProgMode.POM, page=page)
             if read.value != value:
-                raise CvVerifyError(
-                    f"CV{cv} write verification failed twice: expected {value}, "
-                    f"read back {read.value}",
-                    cv=cv,
-                )
+                self._station.pause(self._station.timing.pom_write_settle)
+                read = self.cv_read(cv, address=address, mode=ProgMode.POM, page=page)
+        except RailctlError as exc:
+            # As in `service_write`: the write telegram is out, and this error is
+            # the read-back's. POM has no result echo, so nothing is claimed
+            # beyond "sent".
+            _mark_write_unconfirmed(exc, cv=cv, value=value, echoed=False)
+            raise
+        if read.value != value:
+            raise CvVerifyError(
+                f"CV{cv} write verification failed twice: expected {value}, read back {read.value}",
+                cv=cv,
+            )
         return CvResult(
             cv=cv,
             value=value,
@@ -2342,7 +2441,9 @@ class CvProgrammer:
             return self._write_and_confirm(cv, value, address=None, mode=ProgMode.SERVICE)
 
         try:
-            encoding, echo_confirmed_only = self._retry_once_for_unknown_gap(attempt)
+            encoding, echo_confirmed_only = self._retry_once_for_unknown_gap(
+                attempt, operation="write"
+            )
         except RailctlError:
             self._station.invalidate_caches()
             raise
@@ -2366,7 +2467,14 @@ class CvProgrammer:
                 elapsed=self._station.now() - started,
             )
         if echo_confirmed_only:
-            read = self.cv_read(cv, address=None, mode=ProgMode.SERVICE)
+            try:
+                read = self.cv_read(cv, address=None, mode=ProgMode.SERVICE)
+            except RailctlError as exc:
+                # The write is out and the station echoed it. An error from here
+                # on is about the READ-BACK, and must not be published as if no
+                # write had been sent.
+                _mark_write_unconfirmed(exc, cv=cv, value=value, echoed=True)
+                raise
             if read.value != value:
                 raise CvVerifyError(
                     f"CV{cv} write verification failed: wrote {value}, the independent "

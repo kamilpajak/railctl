@@ -17,7 +17,7 @@ import pytest
 
 from railctl.errors import DecoderNoAckError
 from railctl.station.capabilities import Capabilities
-from railctl.station.programming import SESSION_RETRY_NOTE, no_ack_hint
+from railctl.station.programming import RETRY_BOUND_NOTE, SESSION_RETRY_NOTE, no_ack_hint
 from railctl.xbus.codec import encode
 from railctl.xbus.commands import (
     cmd_station_status,
@@ -83,6 +83,37 @@ def test_the_write_hint_does_not_let_the_caller_assume_the_cv_is_unchanged():
     assert "do not assume" not in no_ack_hint(answered_in_session=False, operation="read")
 
 
+@pytest.mark.parametrize("answered", [True, False])
+@pytest.mark.parametrize("operation", ["read", "write"])
+@pytest.mark.parametrize("gap_waited", [True, False])
+def test_every_variant_puts_a_bound_on_trying_again(answered, operation, gap_waited):
+    """`decoder_no_ack` exits 7, "try again" - and CV100 on the reference
+    decoder never acknowledges, in any session (docs/probe-results.md). One
+    failed attempt cannot tell that CV from a flaky read, so the advice itself
+    has to say where it stops."""
+    hint = no_ack_hint(answered_in_session=answered, operation=operation, gap_waited=gap_waited)
+    assert hint.endswith(RETRY_BOUND_NOTE)
+    assert "not without end" in RETRY_BOUND_NOTE
+    assert "unknown, not absent" in RETRY_BOUND_NOTE
+
+
+def test_a_read_lists_the_cv_that_never_acknowledges_as_a_candidate():
+    hint = no_ack_hint(answered_in_session=False, operation="read")
+    assert "never acknowledges a read" in hint
+    assert "never acknowledges a read" not in no_ack_hint(
+        answered_in_session=False, operation="write"
+    )
+
+
+@pytest.mark.parametrize("operation", ["read", "write"])
+def test_once_the_gap_was_waited_out_it_is_no_longer_a_candidate(operation):
+    waited = no_ack_hint(answered_in_session=False, operation=operation, gap_waited=True)
+    assert "session opened too soon" not in waited
+    # The other candidates are untouched by a wait.
+    assert "acknowledges only some of the time" in waited
+    assert "wheels not making contact" in waited
+
+
 # -- the retry is claimed by the code that ran it -------------------------------------
 
 
@@ -98,6 +129,13 @@ def test_a_single_session_failure_claims_no_retry(bench_factory, monkeypatch):
     assert SESSION_RETRY_NOTE not in caught.value.hint
     assert "attempts" not in caught.value.details
     assert "service.session_retried" not in bench.event_names()
+    # The READ path asks for the READ hint. Wired to the write variant it told
+    # the operator of a failed read "do not assume the CV is unchanged", and
+    # only the pure function was ever tested for which text is which.
+    assert "do not assume" not in caught.value.hint
+    assert "is the way to tell them apart" in caught.value.hint
+    # No gap was waited out here, so it is still a candidate.
+    assert "session opened too soon" in caught.value.hint
 
 
 def test_a_read_that_failed_twice_says_it_was_retried_and_counts_two_sessions(
@@ -117,6 +155,11 @@ def test_a_read_that_failed_twice_says_it_was_retried_and_counts_two_sessions(
     assert caught.value.hint.endswith(SESSION_RETRY_NOTE)
     assert caught.value.details["attempts"] == 2
     assert bench.event_names().count("service.session_retried") == 1
+    # The second attempt ran after the whole gap, and the hint says so in its
+    # last sentence - so it must not also list that gap as a possible cause.
+    assert "session opened too soon" not in caught.value.hint
+    assert "is the way to tell them apart" in caught.value.hint
+    assert "do not assume" not in caught.value.hint
     # The second failure is the outcome, not a side effect of handling the first.
     assert caught.value.__context__ is None
     assert bench.transport.script_pending == []
@@ -153,3 +196,4 @@ def test_a_write_that_failed_twice_carries_the_same_note(bench_factory, monkeypa
     assert caught.value.details["attempts"] == 2
     assert caught.value.hint.endswith(SESSION_RETRY_NOTE)
     assert "do not assume the CV is unchanged" in caught.value.hint
+    assert "session opened too soon" not in caught.value.hint
