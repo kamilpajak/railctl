@@ -14,8 +14,13 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Final, Literal, TypeVar
 
 from railctl.errors import (
+    REASON_BATCH_ENDED,
+    REASON_READS_DISAGREED,
+    REASON_SECOND_READ_FAILED,
+    REASON_SPACER_UNANSWERED,
     AbortedError,
     CvOutOfRangeError,
+    CvReadUnconfirmedError,
     CvVerifyError,
     DecoderNoAckError,
     DecoderNotRespondingError,
@@ -90,6 +95,7 @@ if TYPE_CHECKING:
     from railctl.station.facade import Station
 
 __all__ = [
+    "CONFIRM_SPACER_CVS",
     "SERVICE_BATCH_SIZE",
     "SERVICE_ENCODING_ORDER",
     "UNEXERCISED_BANDS",
@@ -203,6 +209,21 @@ BATCH_ENDING_ERRORS: Final[tuple[type[RailctlError], ...]] = (
 #: bench run shows a long session answering to the last CV.
 SERVICE_BATCH_SIZE: Final[int] = 8
 _REGISTER_COLLISION_MAX: Final[int] = 8  # registers 1..8 collide with CV1..8
+
+#: The CV read BETWEEN two reads of the same CV when nothing else in the
+#: session answered in between: CV8 (manufacturer id), or CV7 (version) when
+#: the CV being confirmed is CV8 itself. Both are read-only and mandatory on
+#: every NMRA decoder, so reading them changes nothing and should answer.
+#:
+#: Why a spacer at all: `21 10` asks the station for its STORED result
+#: (docs/probe-results.md, "Stale-result hazard"), and a request that fails
+#: quietly can be answered with the previous operation's result. If the
+#: previous operation was the first read of the same CV, that stale answer
+#: carries the right CV number and the first read's value - a second read
+#: that "agrees" without the decoder having been asked again. With a
+#: different CV answered in between, a stale answer carries that CV's number
+#: and value instead, which the matcher or the comparison will not accept.
+CONFIRM_SPACER_CVS: Final[tuple[int, int]] = (8, 7)
 
 #: Which step of an operation that moves the ZIMO index pair an error came
 #: from, written into `details["page_phase"]`: `pre_read` = reading CV31/CV32
@@ -394,6 +415,21 @@ class CvProgrammer:
         # scope over which the wheel contact and the programming current are
         # one shared fact - see `no_ack_hint`.
         self._session_answered = False
+        # The CV whose read last produced a value inside the session that is
+        # open right now, or None. A confirming read is only sent when this is
+        # a DIFFERENT CV - see `CONFIRM_SPACER_CVS`. Cleared with
+        # `_session_answered`, because a stored result is a session-scoped
+        # hazard only as far as this code can show.
+        self._last_answered_cv: int | None = None
+        # Whether every service-mode read is confirmed by a second read of the
+        # same CV in the same session. Off by default: no wrong value has been
+        # measured on the reference bench (docs/probe-results.md), and a
+        # confirmation doubles the cost of every read. Switched on per
+        # invocation through `Station.set_read_confirmation`, and read by
+        # `_read_in_open_session`'s callers - so every service read path,
+        # including the internal ones a command never names (CV31/CV32 page
+        # reads, a write's read-back), follows the same switch.
+        self.read_confirmation = False
 
     def _retry_once_for_unknown_gap(self, attempt: Callable[[], _T]) -> _T:
         """Run `attempt`; on a first-session `61 13` with unknown history, retry once.
@@ -971,6 +1007,7 @@ class CvProgrammer:
                 )
         finally:
             self._session_answered = False
+            self._last_answered_cv = None
             self._last_session_end = self._station.now()
             # From here on this instance KNOWS its history: the clock above is
             # authoritative and `_await_session_gap` owns the timing.
@@ -978,7 +1015,12 @@ class CvProgrammer:
             self._station.invalidate_caches()
 
     def service_read(
-        self, cv: int, *, page: CvPage | None = None, page_selected: bool = False
+        self,
+        cv: int,
+        *,
+        page: CvPage | None = None,
+        page_selected: bool = False,
+        confirm: bool | None = None,
     ) -> CvResult:
         """Read one CV over the programming track in service mode.
 
@@ -1013,12 +1055,20 @@ class CvProgrammer:
         this method cannot act on, a non-`None` page emits `page.not_selected`
         so a caller relying on paging in service mode finds out immediately,
         instead of reading whatever page the decoder already had selected.
+
+        `confirm` overrides `read_confirmation` for this one call; `None`
+        follows it. Confirmed, the CV is read, then a spacer CV, then the CV
+        again, all inside this one session - see `_reread_in_open_session`.
         """
+        confirmed = self.read_confirmation if confirm is None else confirm
 
         def attempt() -> CvResult:
             before = self._station.status()
             try:
-                return self._read_in_open_session(cv, page=page, page_selected=page_selected)
+                first = self._read_in_open_session(cv, page=page, page_selected=page_selected)
+                if not confirmed:
+                    return first
+                return self._reread_in_open_session(cv, first)
             finally:
                 self.exit_service_mode(
                     restore_power=before.track_power, restore_hold=before.emergency_stop
@@ -1090,6 +1140,9 @@ class CvProgrammer:
                 on_result(outcome)
 
         try:
+            if self.read_confirmation:
+                self._read_many_confirmed(cvs, record)
+                return outcomes
             for cv in cvs:
                 spec = CvSpec(cv=cv)
                 try:
@@ -1184,7 +1237,137 @@ class CvProgrammer:
         # Reached only when the read produced a value: `_finish_service_read`
         # raises for every other outcome.
         self._session_answered = True
+        self._last_answered_cv = cv
         return result
+
+    def _reread_in_open_session(self, cv: int, first: CvResult) -> CvResult:
+        """Read `cv` a second time in the session `first` answered in.
+
+        Returns `first` with `confirmed=True` when the two bytes agree, and
+        raises `CvReadUnconfirmedError` for every other ending: the bytes
+        differ, the second read fails, or the spacer it needs does not answer.
+        A batch-ending error is re-raised as itself, because it says something
+        about the track and the station that no later CV can get past.
+
+        If the last CV to answer in this session is `cv` itself, a spacer CV
+        (`CONFIRM_SPACER_CVS`) is read first, so the station's stored result
+        belongs to another CV before the second request goes out. The spacer's
+        value is not reported and not compared with anything.
+
+        What agreement does NOT show: that the byte is right when the error
+        is systematic. Two reads made the same way, in the same session, can
+        lose the same acknowledgement twice; this catches an instrument that
+        is wrong intermittently, not one that is wrong consistently. The
+        hardware test in docs/superpowers/plans/2026-12-03-service-read-
+        confirmation.md exists to find out which kind this bench has.
+        """
+        if self._last_answered_cv == cv:
+            spacer = CONFIRM_SPACER_CVS[1] if cv == CONFIRM_SPACER_CVS[0] else CONFIRM_SPACER_CVS[0]
+            try:
+                self._read_in_open_session(spacer)
+            except BATCH_ENDING_ERRORS:
+                raise
+            except RailctlError as exc:
+                raise CvReadUnconfirmedError(
+                    f"CV{cv} read {first.value}, but the spacer read of CV{spacer} that "
+                    f"has to come before a second read did not answer "
+                    f"({exc.code}), so the value is not confirmed",
+                    cv=cv,
+                    details={
+                        "reads": [first.value, None],
+                        "reason": REASON_SPACER_UNANSWERED,
+                        "spacer_cv": spacer,
+                        "spacer_error": exc.code,
+                    },
+                ) from exc
+        try:
+            second = self._read_in_open_session(cv)
+        except BATCH_ENDING_ERRORS:
+            raise
+        except RailctlError as exc:
+            raise CvReadUnconfirmedError(
+                f"CV{cv} read {first.value}, and the confirming read failed ({exc.code}), "
+                f"so the value is not confirmed",
+                cv=cv,
+                details={
+                    "reads": [first.value, None],
+                    "reason": REASON_SECOND_READ_FAILED,
+                    "second_error": exc.code,
+                },
+            ) from exc
+        if second.value != first.value:
+            raise CvReadUnconfirmedError(
+                f"CV{cv} read {first.value} and then {second.value} in the same session; "
+                f"neither value is reported",
+                cv=cv,
+                details={"reads": [first.value, second.value], "reason": REASON_READS_DISAGREED},
+            )
+        return replace(first, confirmed=True, elapsed=first.elapsed + second.elapsed)
+
+    def _read_many_confirmed(
+        self, cvs: Sequence[int], record: Callable[[CvReadOutcome], None]
+    ) -> None:
+        """`service_read_many`'s body when `read_confirmation` is on.
+
+        Two passes over the same CVs, inside the one session the caller opened
+        and will close: every CV is read once, then every CV that answered is
+        read again, in the same order. Reading the group twice rather than each
+        CV twice in a row means the read before a confirming read is normally a
+        different CV, so no spacer is spent on it; `_reread_in_open_session`
+        still adds one when it is not (a group of one, or a CV whose neighbours
+        all failed).
+
+        Outcomes are recorded during the SECOND pass, in list order, once
+        each - a value is not an outcome until it is confirmed. A CV the first
+        pass could not read keeps that first error. A batch-ending error in
+        either pass is recorded on the CV it met; every CV after it that had
+        no value yet is not attempted (both fields `None`), and every CV
+        that had a value but no confirming read is `CvReadUnconfirmedError`
+        with `reason="batch_ended"` - it was measured once, which is not
+        nothing and is not a confirmed value either.
+        """
+        first_pass: list[CvResult | RailctlError] = []
+        ended: RailctlError | None = None
+        for cv in cvs:
+            try:
+                first_pass.append(self._read_in_open_session(cv))
+            except BATCH_ENDING_ERRORS as exc:
+                first_pass.append(exc)
+                ended = exc
+                break
+            except RailctlError as exc:
+                first_pass.append(exc)
+        for index, cv in enumerate(cvs):
+            spec = CvSpec(cv=cv)
+            if index >= len(first_pass):
+                record(CvReadOutcome(spec=spec, result=None, error=None))
+                continue
+            first = first_pass[index]
+            if isinstance(first, RailctlError):
+                record(CvReadOutcome(spec=spec, result=None, error=first))
+                continue
+            if ended is not None:
+                unconfirmed = CvReadUnconfirmedError(
+                    f"CV{cv} read {first.value}, but the session ended ({ended.code}) "
+                    f"before the confirming read, so the value is not confirmed",
+                    cv=cv,
+                    details={
+                        "reads": [first.value, None],
+                        "reason": REASON_BATCH_ENDED,
+                        "batch_error": ended.code,
+                    },
+                )
+                record(CvReadOutcome(spec=spec, result=None, error=unconfirmed))
+                continue
+            try:
+                confirmed = self._reread_in_open_session(cv, first)
+            except BATCH_ENDING_ERRORS as exc:
+                ended = exc
+                record(CvReadOutcome(spec=spec, result=None, error=exc))
+            except RailctlError as exc:
+                record(CvReadOutcome(spec=spec, result=None, error=exc))
+            else:
+                record(CvReadOutcome(spec=spec, result=confirmed, error=None))
 
     def _finish_service_read(
         self,
