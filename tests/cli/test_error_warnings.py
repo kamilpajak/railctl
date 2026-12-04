@@ -34,9 +34,11 @@ from railctl.cli.result import (
     carried_warnings,
     carry_warnings,
 )
-from railctl.errors import DecoderNoAckError, ShortCircuitError
+from railctl.errors import DecoderNoAckError, DecoderNotRespondingError, ShortCircuitError
 from tests.cli import test_backup as backup_tests
 from tests.cli import test_cv as cv_tests
+from tests.cli import test_diff as diff_tests
+from tests.cli import test_restore as restore_tests
 
 runner = CliRunner()
 
@@ -197,6 +199,19 @@ def test_an_interrupt_keeps_the_warnings_gathered_before_it():
     assert _names(body) == ["page.unverified"]
 
 
+def test_an_internal_error_keeps_the_warnings_gathered_before_it():
+    """The safety net is the ending where an operator has the least to go on;
+    a bug that struck after a retry must not also hide the retry."""
+    ctx = _ctx("json")
+    bug = RuntimeError("something this tool did not expect")
+    carry_warnings(bug, [ResultWarning(name="service.session_retried", message="retried once")])
+    with pytest.raises(typer.Exit):
+        run("cv read", ctx, _raising(bug))
+    body = json.loads(ctx.stderr.getvalue())
+    assert body["code"] == "internal"
+    assert _names(body) == ["service.session_retried"]
+
+
 # -- the wired commands -----------------------------------------------------------
 
 
@@ -280,4 +295,78 @@ def test_backup_ndjson_failure_keeps_the_station_events_in_the_stderr_envelope(
     )
     envelope = _stderr_envelope(result)
     assert envelope["code"] == "short_circuit"
+    assert _names(envelope) == ["service.session_retried"]
+
+
+def test_backup_ndjson_usage_failure_keeps_events_and_the_collections_notices(
+    monkeypatch, tmp_path
+):
+    """The ndjson path has a `ValueError` ending of its own, separate from
+    `run()`'s. CV8 was asked three times first, so there is a notice of the
+    collection's to carry as well as the station's event."""
+    backup_tests._install(
+        monkeypatch,
+        backup_tests.FakeBackupStation(
+            read_errors={8: DecoderNoAckError("CV8: no acknowledgement", cv=8)},
+            emit_events=[RETRIED],
+            batch_raises=ValueError("a value this command refuses"),
+        ),
+    )
+    result = runner.invoke(
+        app, ["backup", "--address", "3", "--out", str(tmp_path / "b.json"), "--format", "ndjson"]
+    )
+    envelope = _stderr_envelope(result)
+    assert envelope["code"] == "usage"
+    assert sorted(_names(envelope)) == ["backup.singleton_retried", "service.session_retried"]
+
+
+# restore and diff: three hand-offs each - the buffered path, and the ndjson
+# path's `RailctlError` and `ValueError` endings. All six were wired and none
+# was pinned; replacing every one with a no-op left the suite green.
+
+
+def _restore(monkeypatch, tmp_path, fake_kwargs: dict[str, object], fmt: str):
+    path = restore_tests.backup_file(tmp_path)
+    restore_tests.install(
+        monkeypatch, restore_tests.FakeRestoreStation(emit_events=[RETRIED], **fake_kwargs)
+    )
+    return restore_tests.invoke(path, "--yes", fmt=fmt)
+
+
+@pytest.mark.parametrize("fmt", ["json", "ndjson"])
+def test_restore_failure_keeps_the_station_events(monkeypatch, tmp_path, fmt):
+    failing = {"write_errors": {4: DecoderNoAckError("CV4 write: no acknowledgement", cv=4)}}
+    envelope = _stderr_envelope(_restore(monkeypatch, tmp_path, failing, fmt))
+    assert envelope["code"] == "decoder_no_ack"
+    assert "service.session_retried" in _names(envelope)
+
+
+@pytest.mark.parametrize("fmt", ["json", "ndjson"])
+def test_restore_usage_failure_keeps_the_station_events(monkeypatch, tmp_path, fmt):
+    failing = {"write_errors": {4: ValueError("a value this command refuses")}}
+    envelope = _stderr_envelope(_restore(monkeypatch, tmp_path, failing, fmt))
+    assert envelope["code"] == "usage"
+    assert "service.session_retried" in _names(envelope)
+
+
+def _diff(monkeypatch, tmp_path, error: Exception, fmt: str):
+    diff_tests.install(
+        monkeypatch, diff_tests.FakeDiffStation(emit_events=[RETRIED], read_errors={31: error})
+    )
+    return diff_tests.invoke(str(diff_tests.file_a(tmp_path)), fmt=fmt)
+
+
+@pytest.mark.parametrize("fmt", ["json", "ndjson"])
+def test_diff_failure_keeps_the_station_events(monkeypatch, tmp_path, fmt):
+    result = _diff(monkeypatch, tmp_path, DecoderNotRespondingError("no answer", cv=31), fmt)
+    envelope = _stderr_envelope(result)
+    assert envelope["code"] == "decoder_not_responding"
+    assert _names(envelope) == ["service.session_retried"]
+
+
+@pytest.mark.parametrize("fmt", ["json", "ndjson"])
+def test_diff_usage_failure_keeps_the_station_events(monkeypatch, tmp_path, fmt):
+    result = _diff(monkeypatch, tmp_path, ValueError("a value this command refuses"), fmt)
+    envelope = _stderr_envelope(result)
+    assert envelope["code"] == "usage"
     assert _names(envelope) == ["service.session_retried"]
