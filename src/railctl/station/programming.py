@@ -2477,7 +2477,10 @@ class CvProgrammer:
                 # instrument that can be wrong. Calling the write failed on it
                 # would record a mismatch nobody established - so ask again,
                 # confirmed, before deciding. Costs nothing when the read-back
-                # agrees, which is every write measured on this bench so far.
+                # agrees. The one disagreement recorded on this bench was a
+                # real refusal (CV32=0, docs/probe-results.md, "The ZIMO index
+                # bank rests at 0:1 and will not leave it"): it now costs the
+                # confirmed re-read and still ends in `cv_verify`.
                 first_read_back = read.value
                 read = self.cv_read(cv, address=None, mode=ProgMode.SERVICE, confirm=True)
                 if read.value != first_read_back:

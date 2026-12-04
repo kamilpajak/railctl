@@ -12,7 +12,11 @@ All notable changes to this project are documented in this file. The format foll
   reports it only if both reads agree.** A disagreement is a failed row with the new code
   `cv_read_unconfirmed` and no value; the row's `reads` keeps both bytes and
   `unconfirmed_reason` says why (`reads_disagreed`, `second_read_failed`,
-  `spacer_unanswered`, `batch_ended`). Every `ok` row now
+  `spacer_unanswered`, `batch_ended`). That row exists only when some other requested CV
+  produced a value. When none did - one CV asked for and unconfirmed, or every CV failed -
+  there are no rows and nothing on stdout: the command fails as a whole with the first
+  CV's error, so `error.code` is `cv_read_unconfirmed` (exit 9) and the same facts are in
+  `error.details.reads` and `error.details.reason`. Every `ok` row now
   carries `confirmed`: `true` when a second read agreed, `null` when the CV was read once -
   never `false`. A read is never confirmed by reading the same CV twice in a row: when
   nothing else answered in between, CV8 (or CV7, when CV8 is the one confirmed) is read
