@@ -8,6 +8,18 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Added
 
+- **`cv read --confirm-reads` reads every CV twice in one programming-track session and
+  reports it only if both reads agree.** A disagreement is a failed row with the new code
+  `cv_read_unconfirmed` and no value; the row's `reads` keeps both bytes and
+  `unconfirmed_reason` says why (`reads_disagreed`, `second_read_failed`,
+  `spacer_unanswered`, `batch_ended`). Every `ok` row now
+  carries `confirmed`: `true` when a second read agreed, `null` when the CV was read once -
+  never `false`. A read is never confirmed by reading the same CV twice in a row: when
+  nothing else answered in between, CV8 (or CV7, when CV8 is the one confirmed) is read
+  first, because the station can answer a quietly failed request with the previous
+  operation's stored result. Off by default; about twice as slow. Opened by a PIKO
+  SmartDecoder XP5 that answered CV251 with 0 once and `61 13` the next time.
+
 - **`cv write` takes `--page CV31:CV32`, so CV257-512 can be written at all.** Before this,
   `Programming.cv_write` demanded a page for an indexed CV and `cv write` had no way to pass
   one, so CV266 (`volume_master`) was unwritable on both tracks. The flag parses exactly as
@@ -139,6 +151,16 @@ All notable changes to this project are documented in this file. The format foll
   since `--page` there is `page_not_applicable`.
 
 ### Fixed
+
+- **A service-mode write whose single read-back disagrees is no longer called failed on that
+  one read.** The read-back is repeated, confirmed. Only when the confirmed pair agrees with
+  the first read-back - three reads, one value - is the write still `cv_verify`. When the
+  confirmed pair says something else, including the value that was written, the write is
+  `cv_read_unconfirmed` with `reason: read_back_disagreed` and all three bytes in
+  `details.reads`: the instrument disagreed with itself, and two reads out of three are a
+  vote, not a measurement. A confirmation that cannot settle it is `cv_read_unconfirmed`
+  too. Nothing changes when the first read-back agrees. `restore` is unaffected: it writes
+  without the station's read-back and verifies each stage itself.
 
 - **ZIMO's CV meanings are applied only to a decoder whose CV8 reads 145.** The catalog is
   ZIMO's, and every command used to name, range-check and gate on it whatever the decoder
