@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Final, Literal
 
 from railctl.errors import (
+    NO_ACK_SOURCE_INFERRED,
     NO_ACK_SOURCE_KEY,
     NO_ACK_SOURCE_STATION,
     DecoderNoAckError,
@@ -699,12 +700,17 @@ def _check_d4(station: Station, *, address: int) -> tuple[Check, bool]:
         return Check("D4", CHECK_TITLES["D4"], "ok", "POM read unsupported (61 82)"), False
     except DecoderNoAckError as exc:
         # Says what was on the wire: a real `61 13`, or this tool's own reading
-        # of a station that kept answering `61 11`. Unknown either way.
-        heard = (
-            "decoder answered 61 13 (no acknowledgement)"
-            if exc.details.get(NO_ACK_SOURCE_KEY) == NO_ACK_SOURCE_STATION
-            else f"no acknowledgement inferred ({_INFERRED_NO_ACK})"
-        )
+        # of a station that kept answering `61 11`. Unknown either way. Three
+        # branches, not two: an error that recorded NO source is not thereby
+        # an inferred one - `errors.py` leaves the key absent precisely so
+        # that nobody downstream fills it in by guessing, this line included.
+        source = exc.details.get(NO_ACK_SOURCE_KEY)
+        if source == NO_ACK_SOURCE_STATION:
+            heard = "decoder answered 61 13 (no acknowledgement)"
+        elif source == NO_ACK_SOURCE_INFERRED:
+            heard = f"no acknowledgement inferred ({_INFERRED_NO_ACK})"
+        else:
+            heard = "no acknowledgement (whether the station sent 61 13 was not recorded)"
         detail = (
             f"{heard} on the operations track; "
             "check RailCom wiring/configuration on the decoder and re-run the doctor"

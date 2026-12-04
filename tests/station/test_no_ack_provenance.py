@@ -325,7 +325,40 @@ def test_the_doctor_passes_an_inferred_no_ack_through_as_unknown(bench_factory, 
     check = doctor_module._check_d6(bench.station)
     assert check.status == "unknown"
     assert "answered 61 13" not in check.detail
+    # Positively, not only "does not claim a 61 13": the fall-through text "no
+    # result within the service-mode budget" satisfies the line above too, and
+    # deleting D6's whole inferred branch used to leave this test green.
+    assert "61 11" in check.detail
+    assert "inferred" in check.detail
     assert bench.station.capabilities.z21_cv_opcodes is None
+
+
+@pytest.mark.parametrize(
+    ("source", "says", "does_not_say"),
+    [
+        (NO_ACK_SOURCE_STATION, "decoder answered 61 13", "inferred"),
+        (NO_ACK_SOURCE_INFERRED, "inferred", "answered 61 13"),
+        # No source recorded: neither claim may be made on its behalf.
+        (None, "was not recorded", "inferred"),
+    ],
+)
+def test_d4_words_each_provenance_as_what_it_is(
+    bench_factory, monkeypatch, source, says, does_not_say
+):
+    bench = bench_factory()
+
+    def no_ack(cv, *, address=None, page=None):
+        raise DecoderNoAckError("no acknowledgement", cv=cv, source=source)
+
+    monkeypatch.setattr(bench.station.programmer, "pom_read", no_ack)
+    check, _ = doctor_module._check_d4(bench.station, address=3)
+    assert check.status == "unknown"
+    assert says in check.detail
+    assert does_not_say not in check.detail
+    if source is None:
+        assert "answered 61 13" not in check.detail
+    # Unknown, whichever it was: only a 61 82 may write this False.
+    assert bench.station.capabilities.pom_read is None
 
 
 def test_the_doctors_probe_returns_the_inference_instead_of_dropping_it(bench_factory, monkeypatch):
