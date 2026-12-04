@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Final, Literal, TypeVar
 
 from railctl.errors import (
     REASON_BATCH_ENDED,
+    REASON_READ_BACK_DISAGREED,
     REASON_READS_DISAGREED,
     REASON_SECOND_READ_FAILED,
     REASON_SPACER_UNANSWERED,
@@ -1453,8 +1454,13 @@ class CvProgrammer:
         mode: ProgMode = ProgMode.AUTO,
         page: CvPage | None = None,
         page_selected: bool = False,
+        confirm: bool | None = None,
     ) -> CvResult:
         """Read one CV, choosing POM or service mode through `resolve_mode`.
+
+        `confirm` reaches `service_read` only: a POM read is never confirmed
+        (on this bench it returns nothing at all, docs/probe-results.md R1),
+        and its result keeps `confirmed=None`.
 
         `address` matters only on the POM path; service mode is addressed
         by track and never sends one. On the POM path this only validates -
@@ -1473,7 +1479,7 @@ class CvProgrammer:
             if resolved_mode is ProgMode.POM:
                 self._require_page(cv, page)
                 return self.pom_read(cv, address=address, page=page)
-            return self.service_read(cv, page=page, page_selected=page_selected)
+            return self.service_read(cv, page=page, page_selected=page_selected, confirm=confirm)
         except RailctlError:
             self.invalidate_pages()
             raise
@@ -2398,10 +2404,19 @@ class CvProgrammer:
         it shows what the station's own result store holds, not that the
         decoder retained the value (docs/probe-results.md, "Service-mode
         WRITE works"), so `_write_and_confirm`'s `echo_confirmed_only` return
-        is what decides whether the read-back has to run. A read-back that
-        disagrees raises `CvVerifyError` naming both values; `verify=False`
+        is what decides whether the read-back has to run. `verify=False`
         skips the read-back and reports `verified=None` - not measured, never
         a mismatch nobody measured.
+
+        A read-back that disagrees is not believed on one read: unless it was
+        already confirmed, the CV is read again with `confirm=True`. Only when
+        that confirmed re-read agrees with the first read-back - three reads,
+        one value - is it `CvVerifyError` naming both values. When it does
+        not, whether it matches the written value or not, the instrument
+        disagreed with itself and the write is `CvReadUnconfirmedError`
+        (`reason: read_back_disagreed`): unknown, never `verified=True` by
+        two reads out of three. A confirmation that cannot be completed raises
+        its own `CvReadUnconfirmedError` out of `cv_read`.
 
         `BLIND_WRITE_CVS` - which exists to skip an unreliable POM re-read
         after a write that could change the answering address - has nothing to
@@ -2444,6 +2459,31 @@ class CvProgrammer:
             )
         if echo_confirmed_only:
             read = self.cv_read(cv, address=None, mode=ProgMode.SERVICE)
+            if read.value != value and read.confirmed is not True:
+                # One unconfirmed read against the write is one byte from an
+                # instrument that can be wrong. Calling the write failed on it
+                # would record a mismatch nobody established - so ask again,
+                # confirmed, before deciding. Costs nothing when the read-back
+                # agrees, which is every write measured on this bench so far.
+                first_read_back = read.value
+                read = self.cv_read(cv, address=None, mode=ProgMode.SERVICE, confirm=True)
+                if read.value != first_read_back:
+                    # The instrument disagreed with itself on this CV. Siding
+                    # with the confirmed pair - least of all because it matches
+                    # what was written - would be a vote, and the written value
+                    # is exactly what a stale or echoed result could carry.
+                    raise CvReadUnconfirmedError(
+                        f"CV{cv} was written {value}; the read-back said "
+                        f"{first_read_back} and a confirmed re-read then said "
+                        f"{read.value} twice, so whether the decoder kept {value} "
+                        f"is not established",
+                        cv=cv,
+                        details={
+                            "reads": [first_read_back, read.value, read.value],
+                            "reason": REASON_READ_BACK_DISAGREED,
+                            "wrote": value,
+                        },
+                    )
             if read.value != value:
                 raise CvVerifyError(
                     f"CV{cv} write verification failed: wrote {value}, the independent "
