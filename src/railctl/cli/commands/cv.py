@@ -1107,7 +1107,15 @@ def register(app: typer.Typer) -> None:
                     settings=settings,
                     stdin=sys.stdin,
                     stderr=output.stderr,
-                    retry_argv=[*argv_hint, "--page", str(page)],
+                    # `--confirm-reads` rides along, as it does on the sweep
+                    # gate below: the run that answers this question must be
+                    # the run that was asked for, not a single-read one.
+                    retry_argv=[
+                        *argv_hint,
+                        "--page",
+                        str(page),
+                        *(["--confirm-reads"] if confirm_reads else []),
+                    ],
                 )
             # A confirmed read is two reads, so the 60 s gate counts both.
             reads_per_cv = 2 if confirm_reads else 1

@@ -2108,3 +2108,53 @@ def test_the_sweep_gate_counts_two_reads_per_cv_when_confirming(monkeypatch):
     body = _stderr_envelope(result)
     assert body["code"] == "confirmation_required"
     assert ["railctl", "cv", "read", "1-18", "--confirm-reads", "--yes"] in body["suggestions"]
+
+
+def test_the_page_refusal_keeps_confirm_reads_in_its_suggestion(monkeypatch):
+    """`--page` with no indexed CV is refused with the command to run instead.
+    That command must still confirm: a suggestion that dropped the flag would
+    hand back single-read values to an operator who asked for confirmed ones."""
+
+    def explode(*_a, **_k):
+        raise AssertionError("the page refusal must come before the station opens")
+
+    monkeypatch.setattr(Station, "open", staticmethod(explode))
+    result = runner.invoke(
+        app,
+        ["cv", "read", "8", "--page", "145:0", "--confirm-reads", "--format", "json"],
+    )
+    assert result.exit_code == USAGE_EXIT_CODE, result.stderr
+    body = _stderr_envelope(result)
+    assert body["details"]["reason"] == "page_not_applicable"
+    assert body["suggestions"] == [["railctl", "cv", "read", "8", "--confirm-reads"]]
+
+
+def test_the_page_write_gate_keeps_confirm_reads_in_its_suggestion(monkeypatch):
+    """The CV31/CV32 confirmation is answered by re-running its suggestion with
+    `--yes`. Same rule as the sweep gate: the run that follows the answer is
+    the run that was asked for, confirmation included."""
+
+    def explode(*_a, **_k):
+        raise AssertionError("the station must not be opened before the page gate is answered")
+
+    monkeypatch.setattr(Station, "open", staticmethod(explode))
+    result = runner.invoke(
+        app,
+        [
+            "cv",
+            "read",
+            str(INDEXED_CV),
+            "--page",
+            "145:0",
+            "--confirm-reads",
+            "--non-interactive",
+            "--format",
+            "json",
+        ],
+    )
+    assert result.exit_code == USAGE_EXIT_CODE, result.stderr
+    body = _stderr_envelope(result)
+    assert body["code"] == "confirmation_required"
+    assert body["suggestions"] == [
+        ["railctl", "cv", "read", str(INDEXED_CV), "--page", "145:0", "--confirm-reads", "--yes"]
+    ]
