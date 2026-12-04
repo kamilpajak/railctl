@@ -671,6 +671,21 @@ CV_PAGE_OPT = Option(
     type="string",
     default=None,
 )
+#: Off by default: no wrong service-mode value has been measured on the
+#: reference bench, and confirming doubles the time of every read. The hardware
+#: test in docs/superpowers/plans/2026-12-03-service-read-confirmation.md is
+#: what decides whether the default moves.
+CV_READ_CONFIRM_READS_OPT = Option(
+    name="--confirm-reads",
+    help=(
+        "read every CV a second time in the same programming-track session and report "
+        "it only if both reads agree; a disagreement fails that CV with "
+        "cv_read_unconfirmed instead of reporting either value. About twice as slow. "
+        "Service mode only: a POM read is never confirmed"
+    ),
+    type="boolean",
+    default=False,
+)
 #: `cv write`'s `--page`: the same flag, the same CV31:CV32 token and the same
 #: parser as `cv read`'s, with help that says what a WRITE does with it, per
 #: track. On the programming track the station reads the pair first and puts it
@@ -744,6 +759,7 @@ CV_PROGRAMMING_ERRORS: Final[ErrorFamily] = (
     errors.StationBusyError,
     errors.DecoderNotRespondingError,
     errors.CvVerifyError,
+    errors.CvReadUnconfirmedError,
     errors.CvOutOfRangeError,
     errors.PomReadUnsupportedError,
     errors.IndexPageRequiredError,
@@ -773,6 +789,16 @@ CATALOG_ERRORS: Final[ErrorFamily] = (errors.CatalogError,)
 #: field exists. Where a path demonstrably does not exist, say so.
 _SERVICE_ONLY_EXCLUSIONS: Final[frozenset[type[errors.RailctlError]]] = frozenset(
     {errors.PomReadUnsupportedError, errors.TrackPowerError}
+)
+
+#: Reachable only where read confirmation is switched on (`cv read
+#: --confirm-reads`) or where a write's own read-back runs (`cv write`, which
+#: verifies by default). `backup` and `diff` never switch confirmation on and
+#: never write; `restore` writes with `verify=False` and verifies each stage
+#: with single reads of its own. Publishing the code there would be a branch a
+#: caller can never take - wire the command first, then drop it from this set.
+_READ_CONFIRMATION_ONLY: Final[frozenset[type[errors.RailctlError]]] = frozenset(
+    {errors.CvReadUnconfirmedError}
 )
 
 CV_READ_ERRORS: Final[ErrorFamily] = (
@@ -805,7 +831,7 @@ _CV_READ = CommandMeta(
     exit_codes=CV_READ_EXIT_CODES,
     error_codes=CV_READ_ERROR_CODES,
     arguments=(CV_SPEC_ARG,),
-    options=(CV_READ_MODE_OPT, CV_PAGE_OPT),
+    options=(CV_READ_MODE_OPT, CV_PAGE_OPT, CV_READ_CONFIRM_READS_OPT),
     confirms=True,
 )
 CV_WRITE_CONFIRM_OPT = Option(
@@ -916,7 +942,7 @@ BACKUP_PAGE_OPT = Option(
 #: Plus the three endings that are about the FILE rather than the decoder, all
 #: three of them named in this command's `_COMMAND_EXIT_MEANINGS` row.
 BACKUP_ERRORS: Final[ErrorFamily] = (
-    *CV_READ_ERRORS,
+    *(klass for klass in CV_READ_ERRORS if klass not in _READ_CONFIRMATION_ONLY),
     errors.BackupFileError,
     errors.BackupIncompleteError,
 )
@@ -1047,7 +1073,11 @@ RESTORE_CONFIRM_OPT = Option(
 #: has no POM path at all (D1). Several restore-specific failures share the
 #: domain-failure exit code - see `_COMMAND_EXIT_MEANINGS`.
 RESTORE_ERRORS: Final[ErrorFamily] = (
-    *(klass for klass in CV_WRITE_ERRORS if klass not in _SERVICE_ONLY_EXCLUSIONS),
+    *(
+        klass
+        for klass in CV_WRITE_ERRORS
+        if klass not in _SERVICE_ONLY_EXCLUSIONS | _READ_CONFIRMATION_ONLY
+    ),
     errors.AddressSetIncompleteError,
     errors.BackupFileError,
     errors.DecoderIdentityMismatchError,
@@ -1145,7 +1175,13 @@ DIFF_ERRORS: Final[ErrorFamily] = (
     *(
         klass
         for klass in CV_READ_ERRORS
-        if klass not in {errors.CvVerifyError, *_SERVICE_ONLY_EXCLUSIONS, *CONFIRM_ERRORS}
+        if klass
+        not in {
+            errors.CvVerifyError,
+            *_SERVICE_ONLY_EXCLUSIONS,
+            *_READ_CONFIRMATION_ONLY,
+            *CONFIRM_ERRORS,
+        }
     ),
     errors.AddressSetIncompleteError,
     errors.BackupFileError,

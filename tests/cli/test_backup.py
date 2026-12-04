@@ -266,9 +266,12 @@ def test_the_backup_row_publishes_its_safety_facts():
     assert meta.schema == BACKUP_SCHEMA
     # `cv read`'s whole family: a backup is a batch of CV reads through the same
     # station paths. It adds the two endings that are about the FILE, which is why
-    # the exit-code sets are equal and the error-code sets are not.
+    # the exit-code sets are equal and the error-code sets are not. Less
+    # `cv_read_unconfirmed`: a backup never switches read confirmation on.
     assert meta.exit_codes == command_meta("cv read").exit_codes
-    assert set(command_meta("cv read").error_codes) < set(meta.error_codes)
+    assert set(command_meta("cv read").error_codes) - {"cv_read_unconfirmed"} < set(
+        meta.error_codes
+    )
     # The failures this command is judged on, named. Asserted on `error_codes`
     # since 0.3.0 - most of these share exit 9, so the same claim about
     # `exit_codes` would hold for failures backup cannot reach.

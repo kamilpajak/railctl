@@ -305,7 +305,9 @@ def test_cv_read_names_a_zimo_cv_by_its_zimo_name_on_a_zimo(monkeypatch):
     fake, result = _cv_read(monkeypatch, "251", read_values={8: 145, 251: 251})
     assert result.exit_code == 0, result.stderr
     body = json.loads(result.stdout)["result"]
-    assert body["cvs"] == [{"cv": 251, "name": "serial_byte_1", "status": "ok", "value": 251}]
+    assert body["cvs"] == [
+        {"cv": 251, "name": "serial_byte_1", "status": "ok", "value": 251, "confirmed": None}
+    ]
     assert (body["manufacturer_id"], body["profile"]) == (145, "zimo-ms-mx")
     assert _warnings(result, WARNING_VENDOR_NAMES_WITHHELD) == []
     # CV8 was asked for once, after the batch, because CV251's name hangs on it.
@@ -316,7 +318,7 @@ def test_cv_read_shows_a_zimo_cv_unnamed_on_another_make(monkeypatch):
     _fake, result = _cv_read(monkeypatch, "251", read_values={8: PIKO, 251: 132})
     assert result.exit_code == 0, result.stderr
     body = json.loads(result.stdout)["result"]
-    assert body["cvs"] == [{"cv": 251, "name": "", "status": "ok", "value": 132}]
+    assert body["cvs"] == [{"cv": 251, "name": "", "status": "ok", "value": 132, "confirmed": None}]
     assert (body["manufacturer_id"], body["profile"]) == (PIKO, "nmra")
     (warning,) = _warnings(result, WARNING_VENDOR_NAMES_WITHHELD)
     assert warning["details"] == {"cvs": [251], "manufacturer_id": PIKO, "profile": "nmra"}

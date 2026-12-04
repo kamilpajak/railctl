@@ -921,7 +921,7 @@ def test_cv_read_uses_service_mode_when_the_resolved_mode_is_service(bench_facto
     monkeypatch.setattr(
         bench.station.programmer,
         "service_read",
-        lambda cv, *, page=None, page_selected=False: "SERVICE-RESULT",
+        lambda cv, *, page=None, page_selected=False, confirm=None: "SERVICE-RESULT",
     )
 
     assert bench.station.programmer.cv_read(8) == "SERVICE-RESULT"

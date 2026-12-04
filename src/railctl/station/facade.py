@@ -346,6 +346,14 @@ class Station:
                 clear()
 
     # -- CV programming -------------------------------------------------
+    def set_read_confirmation(self, enabled: bool) -> None:
+        """Confirm every service-mode read from here on with a second read of
+        the same CV (`CvProgrammer.read_confirmation`). Per Station, so per
+        CLI invocation: nothing persists it, and a run that did not ask for
+        it reads each CV once, as before."""
+        with self._lock:
+            self.programmer.read_confirmation = enabled
+
     def cv_read(
         self,
         cv: int,

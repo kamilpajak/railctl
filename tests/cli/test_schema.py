@@ -428,8 +428,27 @@ def test_error_codes_list_exactly_the_exception_tree_plus_the_two_reserved_codes
     assert len(error_codes()) == len(published)  # no duplicate rows
     # 42 since port_permission_denied split out of port_busy: the two shared an
     # errno class and nothing else, and port_busy is retryable where a group
-    # membership never clears on a retry.
-    assert len(published) == 42
+    # membership never clears on a retry. 43 since cv_read_unconfirmed: a value
+    # two service reads disagreed on is unknown, and no older code says that.
+    assert len(published) == 43
+
+
+def test_cv_read_unconfirmed_is_published_only_where_it_can_be_raised():
+    """`cv read --confirm-reads` and `cv write`'s own read-back can raise it.
+    backup and diff never switch confirmation on, and restore writes with
+    `verify=False` and checks each stage with single reads of its own - so a
+    caller of those three would be branching on a code that never arrives."""
+    reach = {
+        path: "cv_read_unconfirmed" in command_meta(path).error_codes
+        for path in ("cv read", "cv write", "backup", "diff", "restore")
+    }
+    assert reach == {
+        "cv read": True,
+        "cv write": True,
+        "backup": False,
+        "diff": False,
+        "restore": False,
+    }
 
 
 def test_error_code_rows_read_their_facts_off_the_class():

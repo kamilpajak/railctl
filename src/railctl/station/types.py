@@ -109,6 +109,13 @@ class CvResult:
     #: `CvProgrammer.cv_write`). `None` = no restore was made, which on the
     #: main track means the decoder was left on `page`.
     page_restore: PageSelection | None = None
+    #: read only: `True` = a second service-mode read of the same CV, in the
+    #: same session and separated from the first by a read of another CV,
+    #: returned the same byte. `None` = read once, not checked - the default,
+    #: and always the case for a write and for a POM read. Never `False`: two
+    #: reads that disagree raise `CvReadUnconfirmedError` instead of returning,
+    #: so `False` would hand back a value nobody could trust.
+    confirmed: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)

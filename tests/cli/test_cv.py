@@ -46,7 +46,9 @@ from railctl.cli.cvspec import parse_cv_spec
 from railctl.cli.deps import UsageProblem
 from railctl.cli.main import app
 from railctl.errors import (
+    REASON_READS_DISAGREED,
     CvOutOfRangeError,
+    CvReadUnconfirmedError,
     CvVerifyError,
     DecoderNotRespondingError,
     IndexPageRequiredError,
@@ -306,9 +308,21 @@ def test_build_cv_read_all_ok_names_the_cvs_and_exits_zero():
     assert built.result["ok"] == 2
     assert built.result["failed"] == 0
     rows = built.result["cvs"]
-    assert rows[0] == {"cv": 8, "name": "manufacturer_id", "status": "ok", "value": 145}
+    assert rows[0] == {
+        "cv": 8,
+        "name": "manufacturer_id",
+        "status": "ok",
+        "value": 145,
+        "confirmed": None,
+    }
     # No catalog entry -> empty name, a smaller claim than an invented one.
-    assert rows[1] == {"cv": UNCURATED_CV, "name": "", "status": "ok", "value": 5}
+    assert rows[1] == {
+        "cv": UNCURATED_CV,
+        "name": "",
+        "status": "ok",
+        "value": 5,
+        "confirmed": None,
+    }
     assert "CV8 manufacturer_id = 145" in built.lines
     assert f"CV{UNCURATED_CV} = 5" in built.lines
 
@@ -528,6 +542,9 @@ class FakeCvStation:
         #: they are dropped, exactly like the real `Station.emit`.
         self.emit_events = emit_events or []
         self.on_event: object | None = None
+        #: Every `set_read_confirmation` call, in order. The real switch lives
+        #: on the programmer; here it decides what `confirmed` reads report.
+        self.read_confirmation_calls: list[bool] = []
 
     def _emit_all(self) -> None:
         if self.on_event is None:
@@ -543,6 +560,15 @@ class FakeCvStation:
     def version(self) -> StationVersion:
         return StationVersion(raw=0x40, station_id=0x12)
 
+    def set_read_confirmation(self, enabled: bool) -> None:
+        self.read_confirmation_calls.append(enabled)
+
+    def _confirmed(self) -> bool | None:
+        """What the real programmer reports once the switch is on: every
+        value that comes back was confirmed, and `None` when it is off."""
+        calls = self.read_confirmation_calls
+        return True if calls and calls[-1] else None
+
     def cv_read(self, cv, *, address=None, mode=ProgMode.SERVICE, page=None):
         self.singleton_calls.append({"cv": cv, "address": address, "mode": mode})
         error = self.read_errors.get(cv)
@@ -556,6 +582,7 @@ class FakeCvStation:
             operation="read",
             verified=None,
             elapsed=0.01,
+            confirmed=self._confirmed(),
         )
 
     def cv_read_many(self, specs, *, address=None, mode=ProgMode.SERVICE, on_progress=None):
@@ -581,6 +608,7 @@ class FakeCvStation:
                         operation="read",
                         verified=None,
                         elapsed=0.01,
+                        confirmed=self._confirmed(),
                     ),
                     error=None,
                 )
@@ -677,7 +705,7 @@ def test_cv_read_service_happy_path_carries_both_keys_and_the_notice(monkeypatch
     assert payload["result"]["mode"] == "service"
     assert payload["result"]["track"] == "prog"
     assert payload["result"]["cvs"] == [
-        {"cv": 8, "name": "manufacturer_id", "status": "ok", "value": 145}
+        {"cv": 8, "name": "manufacturer_id", "status": "ok", "value": 145, "confirmed": None}
     ]
     assert PROG_TRACK_NOTICE in result.stderr
     assert fake.read_calls[0]["mode"] is ProgMode.SERVICE
@@ -887,7 +915,9 @@ def test_cv_read_31_alone_is_served_as_a_singleton_read(monkeypatch):
     assert [call["cv"] for call in fake.singleton_calls] == [31]
     assert fake.read_calls == []  # no empty batch went out
     rows = json.loads(result.stdout)["result"]["cvs"]
-    assert rows == [{"cv": 31, "name": "index_page_high", "status": "ok", "value": 145}]
+    assert rows == [
+        {"cv": 31, "name": "index_page_high", "status": "ok", "value": 145, "confirmed": None}
+    ]
 
 
 def test_cv_read_a_range_containing_the_selectors_splits_and_merges_in_request_order(monkeypatch):
@@ -2003,3 +2033,149 @@ def test_a_refused_main_track_write_names_the_cv_operation_not_a_drive(monkeypat
     body = _stderr_envelope(result)
     assert "CV write" in body["message"]
     assert "speed" not in body["message"]
+
+
+# -- read confirmation -----------------------------------------------------------
+
+
+def test_cv_read_without_confirm_reads_never_touches_the_switch(monkeypatch):
+    fake = _install(monkeypatch, FakeCvStation(read_values={8: 145}))
+    result = runner.invoke(app, ["cv", "read", "8", "--format", "json"])
+    assert result.exit_code == 0, result.stderr
+    assert fake.read_confirmation_calls == []
+    assert json.loads(result.stdout)["result"]["cvs"][0]["confirmed"] is None
+
+
+def test_cv_read_confirm_reads_switches_the_station_before_any_read(monkeypatch):
+    fake = _install(monkeypatch, FakeCvStation(read_values={8: 145, 31: 0}))
+    result = runner.invoke(app, ["cv", "read", "8,31", "--confirm-reads", "--format", "json"])
+    assert result.exit_code == 0, result.stderr
+    assert fake.read_confirmation_calls == [True]
+    rows = json.loads(result.stdout)["result"]["cvs"]
+    # The batch and the CV31 singleton both follow the one switch.
+    assert [row["confirmed"] for row in rows] == [True, True]
+
+
+def test_cv_read_confirm_reads_says_so_in_the_human_text(monkeypatch):
+    _install(monkeypatch, FakeCvStation(read_values={8: 145}))
+    result = runner.invoke(app, ["cv", "read", "8", "--confirm-reads"])
+    assert result.exit_code == 0, result.stderr
+    assert "CV8 manufacturer_id = 145 (confirmed by a second read)" in result.stdout
+
+
+def test_cv_read_an_unconfirmed_cv_is_a_failed_row_with_its_own_code(monkeypatch):
+    """Two reads that disagreed are neither a value nor silence: the row fails
+    with `cv_read_unconfirmed`, carries no `value`, and the batch is partial.
+    The bytes and the reason are machine-readable on the row - a script must
+    tell a real disagreement from a silent spacer without parsing prose."""
+    unconfirmed = CvReadUnconfirmedError(
+        "CV251 read 0 and then 251",
+        cv=251,
+        details={"reads": [0, 251], "reason": REASON_READS_DISAGREED},
+    )
+    _install(
+        monkeypatch,
+        FakeCvStation(read_values={8: 145}, read_errors={251: unconfirmed}),
+    )
+    result = runner.invoke(app, ["cv", "read", "8,251", "--confirm-reads", "--format", "json"])
+    assert result.exit_code == PARTIAL_EXIT_CODE, result.stderr
+    rows = json.loads(result.stdout)["result"]["cvs"]
+    assert rows[1]["status"] == "failed"
+    assert rows[1]["error"] == "cv_read_unconfirmed"
+    assert rows[1]["reads"] == [0, 251]
+    assert rows[1]["unconfirmed_reason"] == "reads_disagreed"
+    assert "value" not in rows[1]
+
+
+def test_cv_read_unconfirmed_is_a_published_cv_read_code():
+    assert "cv_read_unconfirmed" in command_meta("cv read").error_codes
+
+
+def test_the_sweep_gate_counts_two_reads_per_cv_when_confirming(monkeypatch):
+    """18 CVs is under the gate read once (18 x 1.7 s) and over it read twice
+    (36 reads), so it asks - and the suggestion keeps --confirm-reads, or the
+    operator who answers it would get a different run from the one refused."""
+
+    def explode(*_a, **_k):
+        raise AssertionError("the station must not be opened for a refused sweep")
+
+    monkeypatch.setattr(Station, "open", staticmethod(explode))
+    result = runner.invoke(
+        app,
+        ["cv", "read", "1-18", "--confirm-reads", "--non-interactive", "--format", "json"],
+    )
+    assert result.exit_code == USAGE_EXIT_CODE
+    body = _stderr_envelope(result)
+    assert body["code"] == "confirmation_required"
+    assert ["railctl", "cv", "read", "1-18", "--confirm-reads", "--yes"] in body["suggestions"]
+    # The question states the time of the run it gates: 18 CVs x 2 reads x
+    # 1.7 s = 61 s. Counting one read per CV would say 30 s for a run that
+    # takes twice that - and the question says why it is doubled.
+    assert "reading 18 CVs takes roughly 61 s" in body["message"]
+    assert "measured, two reads per CV with --confirm-reads; POM is slower" in body["message"]
+
+
+def test_the_sweep_gate_estimate_is_one_read_per_cv_without_confirm_reads(monkeypatch):
+    """The other side of the same sentence: 36 CVs read once is the same 61 s,
+    and the question must not claim two reads per CV for a run that makes one."""
+
+    def explode(*_a, **_k):
+        raise AssertionError("the station must not be opened for a refused sweep")
+
+    monkeypatch.setattr(Station, "open", staticmethod(explode))
+    result = runner.invoke(app, ["cv", "read", "1-36", "--non-interactive", "--format", "json"])
+    assert result.exit_code == USAGE_EXIT_CODE
+    message = _stderr_envelope(result)["message"]
+    assert "reading 36 CVs takes roughly 61 s" in message
+    assert "measured; POM is slower" in message
+    assert "two reads per CV" not in message
+
+
+def test_the_page_refusal_keeps_confirm_reads_in_its_suggestion(monkeypatch):
+    """`--page` with no indexed CV is refused with the command to run instead.
+    That command must still confirm: a suggestion that dropped the flag would
+    hand back single-read values to an operator who asked for confirmed ones."""
+
+    def explode(*_a, **_k):
+        raise AssertionError("the page refusal must come before the station opens")
+
+    monkeypatch.setattr(Station, "open", staticmethod(explode))
+    result = runner.invoke(
+        app,
+        ["cv", "read", "8", "--page", "145:0", "--confirm-reads", "--format", "json"],
+    )
+    assert result.exit_code == USAGE_EXIT_CODE, result.stderr
+    body = _stderr_envelope(result)
+    assert body["details"]["reason"] == "page_not_applicable"
+    assert body["suggestions"] == [["railctl", "cv", "read", "8", "--confirm-reads"]]
+
+
+def test_the_page_write_gate_keeps_confirm_reads_in_its_suggestion(monkeypatch):
+    """The CV31/CV32 confirmation is answered by re-running its suggestion with
+    `--yes`. Same rule as the sweep gate: the run that follows the answer is
+    the run that was asked for, confirmation included."""
+
+    def explode(*_a, **_k):
+        raise AssertionError("the station must not be opened before the page gate is answered")
+
+    monkeypatch.setattr(Station, "open", staticmethod(explode))
+    result = runner.invoke(
+        app,
+        [
+            "cv",
+            "read",
+            str(INDEXED_CV),
+            "--page",
+            "145:0",
+            "--confirm-reads",
+            "--non-interactive",
+            "--format",
+            "json",
+        ],
+    )
+    assert result.exit_code == USAGE_EXIT_CODE, result.stderr
+    body = _stderr_envelope(result)
+    assert body["code"] == "confirmation_required"
+    assert body["suggestions"] == [
+        ["railctl", "cv", "read", str(INDEXED_CV), "--page", "145:0", "--confirm-reads", "--yes"]
+    ]

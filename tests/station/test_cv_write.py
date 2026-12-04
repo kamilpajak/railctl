@@ -1,10 +1,14 @@
 # tests/station/test_cv_write.py
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from railctl.errors import (
+    REASON_READ_BACK_DISAGREED,
     CvOutOfRangeError,
+    CvReadUnconfirmedError,
     CvVerifyError,
     DecoderNoAckError,
     DecoderNotRespondingError,
@@ -921,18 +925,106 @@ def test_service_write_raises_cv_verify_error_when_the_read_back_disagrees_with_
         lambda *a, **k: CvValue(raw_cv=8, value=145, ident=0x14, z21_form=True),
     )
     monkeypatch.setattr(programmer, "exit_service_mode", lambda **_: None)
-    monkeypatch.setattr(
-        programmer,
-        "cv_read",
-        lambda cv, *, address=None, mode=ProgMode.AUTO, page=None: make_cv_result(
-            cv=cv, value=99, mode=mode
-        ),
-    )
+    confirms: list[bool | None] = []
+
+    def fake_cv_read(cv, *, address=None, mode=ProgMode.AUTO, page=None, confirm=None):
+        # Since read confirmation: one unconfirmed read is not enough to call a
+        # write failed, so the mismatch is asked again, confirmed - and only a
+        # confirmed 99, agreeing with the first read-back, makes this a
+        # CvVerifyError: three reads, one value.
+        confirms.append(confirm)
+        return replace(make_cv_result(cv=cv, value=99, mode=mode), confirmed=confirm)
+
+    monkeypatch.setattr(programmer, "cv_read", fake_cv_read)
     with pytest.raises(CvVerifyError) as caught:
         programmer.service_write(8, 145, verify=True)
+    assert confirms == [None, True]
     assert caught.value.cv == 8
     assert "145" in str(caught.value) and "99" in str(caught.value)
     assert caught.value.details == {"wrote": 145, "read_back": 99}
+
+
+def _echo_confirmed_write(bench_factory, monkeypatch, reads):
+    """A service write the station confirms only by its echo, so the read-back
+    runs; `reads` is what each `cv_read` call returns, in order, or raises."""
+    from railctl.xbus.replies import CvValue
+
+    bench = bench_factory(capabilities=make_capabilities(z21_cv_opcodes=True))
+    programmer = bench.station.programmer
+    bench.expect(cmd_station_status(), reply=STATUS_POWERED)
+    bench.expect(cmd_z21_cv_write(8, 145), reply=ACK)
+    monkeypatch.setattr(
+        programmer,
+        "await_result",
+        lambda *a, **k: CvValue(raw_cv=8, value=145, ident=0x14, z21_form=True),
+    )
+    monkeypatch.setattr(programmer, "exit_service_mode", lambda **_: None)
+    calls: list[bool | None] = []
+    queue = list(reads)
+
+    def fake_cv_read(cv, *, address=None, mode=ProgMode.AUTO, page=None, confirm=None):
+        calls.append(confirm)
+        answer = queue.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(programmer, "cv_read", fake_cv_read)
+    return bench, programmer, calls
+
+
+@pytest.mark.parametrize("confirmed_value", [145, 120])
+def test_a_read_back_a_confirmed_reread_contradicts_is_unknown_not_a_vote(
+    bench_factory, monkeypatch, confirmed_value
+):
+    """One read-back of 99 after writing 145, then a CONFIRMED read of another
+    value. The instrument disagreed with itself on this CV, so whether the
+    decoder kept 145 is not established - in either direction. With 145, two
+    of three reads siding with the written value is a vote (plan decision 3),
+    and the written value is no tie-breaker: it is exactly what a stale or
+    echoed result could carry. Never `verified: true`, never `cv_verify`."""
+    first = make_cv_result(cv=8, value=99, mode=ProgMode.SERVICE)
+    again = replace(
+        make_cv_result(cv=8, value=confirmed_value, mode=ProgMode.SERVICE), confirmed=True
+    )
+    _, programmer, calls = _echo_confirmed_write(bench_factory, monkeypatch, [first, again])
+
+    with pytest.raises(CvReadUnconfirmedError) as caught:
+        programmer.service_write(8, 145, verify=True)
+
+    assert calls == [None, True]
+    assert caught.value.cv == 8
+    assert caught.value.details == {
+        "reads": [99, confirmed_value, confirmed_value],
+        "reason": REASON_READ_BACK_DISAGREED,
+        "wrote": 145,
+    }
+
+
+def test_a_read_back_whose_confirmation_fails_is_unknown_not_a_failed_write(
+    bench_factory, monkeypatch
+):
+    """A mismatch the confirmed re-read cannot settle is UNKNOWN. Raising
+    CvVerifyError here would say the decoder did not keep the value, on the
+    word of one read nobody could repeat."""
+    first = make_cv_result(cv=8, value=99, mode=ProgMode.SERVICE)
+    unconfirmed = CvReadUnconfirmedError("x", cv=8, details={"reads": [99, 145]})
+    _, programmer, calls = _echo_confirmed_write(bench_factory, monkeypatch, [first, unconfirmed])
+
+    with pytest.raises(CvReadUnconfirmedError):
+        programmer.service_write(8, 145, verify=True)
+    assert calls == [None, True]
+
+
+def test_a_read_back_that_was_already_confirmed_fails_the_write_at_once(bench_factory, monkeypatch):
+    """With read confirmation on, the read-back is already two agreeing reads;
+    asking a third time would only pay for the same answer."""
+    confirmed = replace(make_cv_result(cv=8, value=99, mode=ProgMode.SERVICE), confirmed=True)
+    _, programmer, calls = _echo_confirmed_write(bench_factory, monkeypatch, [confirmed])
+
+    with pytest.raises(CvVerifyError):
+        programmer.service_write(8, 145, verify=True)
+    assert calls == [None]
 
 
 def test_service_write_raises_cv_verify_error_when_the_echoed_cv_value_does_not_match(
@@ -1940,6 +2032,37 @@ def test_a_restore_that_fails_after_a_failed_write_keeps_the_write_error_as_cont
         "value": 7,
         "state": "failed",
         "error": "decoder_no_ack",
+    }
+
+
+def test_a_restore_that_fails_after_an_unsettled_read_back_does_not_call_the_write_failed(
+    prog_track, monkeypatch
+):
+    """The station echoed the write and the read-back escalation could not
+    settle it: `cv_read_unconfirmed`, whose own contract is that whether the
+    decoder kept the value is not established, in either direction. `failed`
+    would turn that into a measured no. It is the third outcome, by name."""
+    programmer = prog_track.station.programmer
+    _ProgTrackDecoder(programmer, monkeypatch, ignored={(31, 0)})
+
+    def service_write(cv, value, **kwargs):
+        raise CvReadUnconfirmedError(
+            f"CV{cv} was written {value}; the read-back said 0 and a confirmed re-read "
+            f"then said {value} twice",
+            cv=cv,
+            details={"reads": [0, value, value], "reason": "read_back_disagreed", "wrote": value},
+        )
+
+    monkeypatch.setattr(programmer, "service_write", service_write)
+    with pytest.raises(CvVerifyError) as caught:
+        _write_restoring(prog_track)
+    assert caught.value.details["page_phase"] == "restore"
+    assert isinstance(caught.value.__context__, CvReadUnconfirmedError)
+    assert caught.value.details["write"] == {
+        "cv": INDEXED,
+        "value": 7,
+        "state": "unknown",
+        "error": "cv_read_unconfirmed",
     }
 
 

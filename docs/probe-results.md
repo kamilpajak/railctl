@@ -2865,3 +2865,37 @@ The owner heard sound from the locomotive's speaker with F0 on, at least three t
 session. This contradicts "The locomotive has no speaker fitted" in the CV523 cross-encoding
 section; whether a speaker was fitted after that run, or it was missed then, is not known. The
 CV523 listening test that section could not run is therefore runnable now.
+
+## A PIKO XP5 with a stay-alive: service reads failed, then answered, on retry — operator-reported 2026-12-03, bytes NOT captured
+
+A PIKO SmartDecoder XP5 with a stay-alive capacitor on the programming track. Reported by the
+operator from a session whose request and reply bytes were not kept, and whose tool and read
+spacing were not recorded, so this records what was seen, not what the wire carried:
+
+| CV | first attempt | next attempt |
+| --- | --- | --- |
+| 1 | `61 13` | a value |
+| 7 | `61 13` | a value |
+| 29 | `61 13` | a value |
+| 251 | **0** | `61 13` |
+
+### What this does NOT establish
+
+That the decoder acknowledges intermittently. A session opened within ~1.5-1.75 s of the
+previous close fails wholesale with `61 13` and the same CV then reads later ("The session gap
+crosses invocations" above) - the same `61 13`-then-a-value pattern, caused by the station's
+timing, not the decoder. Without the tool and the spacing of these reads, that explanation
+cannot be excluded.
+
+That 0 was wrong - but it is more suspect than an ordinary zero. JMRI documents PIKO CV251 as
+the energy-buffer (stay-alive) setting: read-only, default 132, bit 7 = on, bits 0-3 = buffer
+time (`~/src/JMRI/xml/decoders/piko/cv251-256_v5.1.xml:35`). JMRI includes that file only
+from the XP5.1-G definition (`Piko_SmartDecoder_XP5.1-G_Sound_v1.17.xml`); the other XP5.1
+definitions do not define CV251. So on an XP5.1-G a 0 there is a documented anomaly tied to
+the stay-alive itself, and on other variants it is the ordinary silence-versus-zero ambiguity
+(see "What is still open" above). Which variant was on the bench was not recorded; the
+hardware test records CV7 and CV8 for that reason. What it does establish is that the
+same CV, read twice in a row, came back once as a value and once as no acknowledgement - and
+that railctl would have reported the first as `ok` with nothing to say it was the only read.
+`docs/superpowers/plans/2026-12-03-service-read-confirmation.md` is the plan this opened, and its
+hardware test is the measurement this section is waiting for.
