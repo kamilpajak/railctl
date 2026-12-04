@@ -24,6 +24,7 @@ from railctl.errors import (
 )
 from railctl.station.capabilities import Capabilities
 from railctl.station.programming import CONFIRM_SPACER_CVS
+from railctl.station.types import ProgMode
 from railctl.xbus.codec import encode
 from railctl.xbus.commands import cmd_station_status, cmd_track_power_on, cmd_z21_cv_read
 from railctl.xbus.replies import CvValue, NoAck, ShortCircuit
@@ -124,6 +125,21 @@ def test_confirm_true_overrides_the_switch_for_one_call(bench_factory, monkeypat
     _answer(bench, monkeypatch, [14, 145, 14])
 
     assert bench.station.programmer.service_read(29, confirm=True).confirmed is True
+
+
+def test_cv_read_hands_confirm_to_the_service_read(bench_factory, monkeypatch):
+    """`service_write` escalates a disagreeing read-back through
+    `cv_read(confirm=True)` and then treats what comes back as two agreeing
+    reads. If `cv_read` dropped the keyword, that would be ONE read called
+    confirmed - so the three telegrams are pinned here, through `cv_read`."""
+    bench = _bench(bench_factory, confirmation=False)
+    _script_session(bench, [29, 8, 29])
+    _answer(bench, monkeypatch, [14, 145, 14])
+
+    result = bench.station.programmer.cv_read(29, mode=ProgMode.SERVICE, confirm=True)
+
+    assert result.confirmed is True
+    assert bench.transport.script_pending == []
 
 
 def test_two_reads_that_disagree_report_no_value(bench_factory, monkeypatch):
