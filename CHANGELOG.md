@@ -75,9 +75,22 @@ All notable changes to this project are documented in this file. The format foll
     format stays `railctl/backup/v1`, and no reader ever checked the value, so files
     old and new load in every version. It is a record, never an input: `restore` and
     `diff` take the profile from the CV8 they read.
-  - `restore` / `diff`: a ZIMO-only row withheld for a non-ZIMO decoder is a `skip` with
-    an empty `name`, and `--include-sweep` now also covers those rows; its help text says
-    so.
+  - `diff`: a ZIMO-only row withheld for a non-ZIMO decoder is a `skip` with an empty
+    `name`, and `--include-sweep` now also covers those rows; its help text says so.
+
+- **`restore` refuses a decoder that is not a ZIMO.** When live CV8 equals the file's
+  and is not 145, the run stops before anything is planned or written with
+  `decoder_identity_mismatch`, `details.reason: "identity_unverifiable"` (plus
+  `manufacturer_id` and `profile`), exit 9 like every other gate refusal; `--dry-run` is
+  refused the same way and no flag overrides it. CV250-253 are a type and a serial on a
+  ZIMO only, so on any other make CV8 is all the gate can check, and CV8 tells a make
+  apart, not a locomotive. Such a restore used to be gated on a ZIMO serial read out of
+  the other make's settings. `backup` and `diff` work on these decoders as before, and a
+  ZIMO restore is unchanged. The refusal stays until the gate can check a serial-less
+  decoder's address against the file's
+  (docs/superpowers/specs/2026-12-04-multi-manufacturer-decoders.md, Decision B); until
+  then `identity.profile` is always `"zimo-ms-mx"` and the `"no_serial_for_profile"`
+  reason is not emitted.
 
 - **An indexed CV written without `--page` is refused before the station opens**, still as
   `index_page_required`, now with a hint that names `--page` and a runnable example, and

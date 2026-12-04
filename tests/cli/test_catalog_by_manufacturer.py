@@ -21,11 +21,12 @@ from __future__ import annotations
 
 import json
 import re
+from types import SimpleNamespace
 
 import pytest
 from typer.testing import CliRunner
 
-from railctl.backup import SOURCE_SWEEP, CvRecord, ReadStatus
+from railctl.backup import SOURCE_SWEEP, CvRecord, ReadStatus, plan_restore, read_backup
 from railctl.backup.plan import (
     reason_zimo_only_disagree,
     reason_zimo_only_not_zimo,
@@ -43,9 +44,20 @@ from railctl.catalog import (
     zimo_specific_cvs,
 )
 from railctl.cli.commands.cv import WARNING_ZIMO_NAMES_WITHHELD, _confirm_question
-from railctl.cli.commands.restore import DEGRADED_NO_SERIAL_FOR_PROFILE, WARNING_IDENTITY_DEGRADED
+from railctl.cli.commands.restore import (
+    DEGRADED_NO_SERIAL_FOR_PROFILE,
+    REASON_IDENTITY_UNVERIFIABLE,
+    WARNING_IDENTITY_DEGRADED,
+    IdentityCheck,
+    _identity_json,
+    attach_warnings,
+    check_identity,
+    refuse_unverifiable,
+)
 from railctl.cli.main import app
-from railctl.errors import DecoderNotRespondingError
+from railctl.cli.result import CommandResult
+from railctl.errors import DecoderIdentityMismatchError, DecoderNotRespondingError
+from railctl.exit_codes import DOMAIN_FAILURE_EXIT_CODE
 from tests.cli import test_backup as backup_tests
 from tests.cli import test_cv as cv_tests
 from tests.cli import test_diff as diff_tests
@@ -568,47 +580,186 @@ def _piko_station(**values: int):
     )
 
 
-def test_another_makes_restore_is_gated_on_cv8_alone_and_says_so(monkeypatch, tmp_path):
+#: What a restore onto a decoder the gate knows by make alone is refused with.
+UNVERIFIABLE = {
+    "reason": "identity_unverifiable",
+    "manufacturer_id": PIKO,
+    "profile": "nmra",
+}
+
+
+def _refusal(result) -> dict[str, object]:
+    """The one refusal a restore onto another make ends in: the existing
+    identity error at the existing exit code, published in the manifest."""
+    assert result.exit_code == DOMAIN_FAILURE_EXIT_CODE, result.stderr
+    report = restore_tests.envelope(result)
+    assert report["code"] == "decoder_identity_mismatch"
+    assert restore_tests.publishes(report["code"])
+    assert report["exit_code"] == DOMAIN_FAILURE_EXIT_CODE
+    return report
+
+
+def test_a_restore_onto_another_make_is_refused_and_says_why(monkeypatch, tmp_path):
+    # Owner decision 2026-12-04: CV8 tells a make apart, not a locomotive, so
+    # until the gate can check the address a restore onto a PIKO is refused.
     fake = restore_tests.install(monkeypatch, _piko_station())
-    result = restore_tests.invoke(_piko_restore_file(tmp_path), "--yes")
-    assert result.exit_code == 0, result.stderr
-    assert not {250, 251, 252, 253} & set(fake.reads)
-    identity = restore_tests.payload(result)["identity"]
-    assert identity["profile"] == "nmra"
-    assert identity["decoder_type"] is None
-    assert identity["serial_checked"] is False
-    (warning,) = _warnings(result, WARNING_IDENTITY_DEGRADED)
-    assert warning["details"] == {
-        "manufacturer_id": PIKO,
-        "reason": DEGRADED_NO_SERIAL_FOR_PROFILE,
-    }
-    assert DEGRADED_NO_SERIAL_FOR_PROFILE == "no_serial_for_profile"
+    report = _refusal(restore_tests.invoke(_piko_restore_file(tmp_path), "--yes"))
+    assert report["details"] == UNVERIFIABLE
+    assert REASON_IDENTITY_UNVERIFIABLE == "identity_unverifiable"
+    # Refused on CV8 alone: nothing else was read, and nothing was written.
+    assert fake.reads == [8]
+    assert fake.writes == []
+    assert fake.batches == []
+    # It says why, that nothing overrides it, and what still works.
+    assert f"CV8 = {PIKO}" in report["message"] and "not a ZIMO" in report["message"]
+    assert "no flag overrides" in report["message"]
+    assert "`railctl backup` and `railctl diff` still work" in report["message"]
+    assert "railctl diff" in report["hint"]
 
 
-def test_an_old_file_of_another_make_is_neither_refused_nor_passed_on_its_settings(
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ("--dry-run",),
+        ("--yes", "--include-sweep"),
+        ("--yes", "--with-address"),
+        ("--yes", "--merge-cv29"),
+        ("--yes", "--allow-incomplete"),
+        # The live "serial" of the PIKO fake, which is what a ZIMO's refusal
+        # would have asked to be typed back.
+        ("--yes", "--confirm", "140.50.7"),
+    ],
+    ids=["dry-run", "include-sweep", "with-address", "merge-cv29", "allow-incomplete", "confirm"],
+)
+def test_no_flag_gets_a_restore_onto_another_make_past_the_refusal(monkeypatch, tmp_path, flags):
+    fake = restore_tests.install(monkeypatch, _piko_station())
+    report = _refusal(restore_tests.invoke(_piko_restore_file(tmp_path), *flags))
+    assert report["details"] == UNVERIFIABLE
+    assert report["suggestions"] == []
+    assert fake.writes == []
+
+
+def test_an_old_file_of_another_make_is_refused_as_unverifiable_not_on_its_settings(
     monkeypatch, tmp_path
 ):
     # The file's "serial" 132.50.7 is CV251-253 as they WERE; the decoder reads
-    # 140.50.7 now. Before this change that was a serial-mismatch refusal.
+    # 140.50.7 now. The refusal must not be the ZIMO serial gate run over a
+    # PIKO's settings - no `serial_mismatch`, no token to type back, and
+    # CV250-253 not even read.
     fake = restore_tests.install(monkeypatch, _piko_station())
-    result = restore_tests.invoke(_old_piko_file(tmp_path), "--yes")
+    report = _refusal(restore_tests.invoke(_old_piko_file(tmp_path), "--yes"))
+    assert report["details"] == UNVERIFIABLE
+    assert not {250, 251, 252, 253} & set(fake.reads)
+    assert fake.writes == []
+
+
+def test_a_different_make_than_the_files_is_still_a_measured_mismatch(monkeypatch, tmp_path):
+    # CV8 against the file comes first: "this is not the decoder" was
+    # measured, and must not be reported as "cannot be verified".
+    restore_tests.install(monkeypatch, _piko_station())
+    report = _refusal(restore_tests.invoke(restore_tests.backup_file(tmp_path), "--yes"))
+    assert report["details"]["reason"] == "identity_mismatch"
+    assert (report["details"]["file"], report["details"]["live"]) == (ZIMO_MANUFACTURER_ID, PIKO)
+
+
+def test_the_ndjson_refusal_of_another_make_is_a_lone_summary(monkeypatch, tmp_path):
+    restore_tests.install(monkeypatch, _piko_station())
+    result = restore_tests.invoke(_piko_restore_file(tmp_path), "--yes", fmt="ndjson")
+    assert result.exit_code == DOMAIN_FAILURE_EXIT_CODE, result.stderr
+    lines = restore_tests.ndjson_lines(result.stdout)
+    assert [line["type"] for line in lines] == ["summary"]
+    assert (lines[0]["planned"], lines[0]["exit_code"]) == (0, DOMAIN_FAILURE_EXIT_CODE)
+    assert restore_tests.envelope(result)["details"] == UNVERIFIABLE
+
+
+def test_a_zimo_restore_is_not_refused_and_reports_its_profile(monkeypatch, tmp_path):
+    fake = restore_tests.install(monkeypatch, restore_tests.FakeRestoreStation())
+    result = restore_tests.invoke(restore_tests.backup_file(tmp_path), "--yes")
     assert result.exit_code == 0, result.stderr
-    rows = restore_tests.rows_by_cv(restore_tests.payload(result))
+    identity = restore_tests.payload(result)["identity"]
+    assert (identity["manufacturer_id"], identity["profile"]) == (145, "zimo-ms-mx")
+    # The type half of the gate ran, as before.
+    assert 250 in fake.reads
+
+
+def test_refuse_unverifiable_lets_a_zimo_through_whatever_its_serial_state():
+    for serial in (None, (251, 105, 75)):
+        refuse_unverifiable(
+            IdentityCheck(manufacturer_id=ZIMO_MANUFACTURER_ID, decoder_type=6, serial=serial)
+        )
+
+
+def test_the_gate_itself_still_stops_at_cv8_for_another_make(tmp_path):
+    # `check_identity` measures; `refuse_unverifiable` decides. Keeping them
+    # apart is what lets the address check replace the refusal later.
+    fake = _piko_station()
+    identity = check_identity(fake, read_backup(_old_piko_file(tmp_path)), confirm_token=None)
+    assert (identity.manufacturer_id, identity.zimo, identity.degraded) == (PIKO, False, True)
+    assert identity.decoder_type is None
+    assert fake.reads == [8]
+    with pytest.raises(DecoderIdentityMismatchError) as caught:
+        refuse_unverifiable(identity)
+    assert caught.value.details == UNVERIFIABLE
+
+
+def test_the_vocabulary_of_a_serial_less_profile_is_neutral():
+    # No run reaches these while the refusal stands, so they are pinned at the
+    # function: the reason and the key are fixed before the first tag, and the
+    # address check must find them already neutral.
+    identity = IdentityCheck(manufacturer_id=PIKO, decoder_type=None, serial=None, zimo=False)
+    assert _identity_json(identity) == {
+        "manufacturer_id": PIKO,
+        "decoder_type": None,
+        "serial": None,
+        "serial_checked": False,
+        "serial_overridden": False,
+        "profile": "nmra",
+    }
+    outcome = CommandResult(schema="x", command="restore")
+    invocation = SimpleNamespace(allow_incomplete=False)
+    state = SimpleNamespace(identity=identity, plan=SimpleNamespace(invocation=invocation))
+    attach_warnings(outcome, state)
+    (warning,) = outcome.warnings
+    assert warning.name == WARNING_IDENTITY_DEGRADED
+    assert warning.details == {"manufacturer_id": PIKO, "reason": "no_serial_for_profile"}
+    assert DEGRADED_NO_SERIAL_FOR_PROFILE == "no_serial_for_profile"
+
+
+def _piko_plan(*, include_sweep: bool):
+    records = (
+        *restore_tests.default_records(),
+        restore_tests.record(56, 150, name="reg_pi"),
+        restore_tests.record(251, 132, name="serial_byte_1"),
+    )
+    rows = plan_restore(
+        records,
+        {},
+        catalog_for(CATALOG, PIKO),
+        restore_tests.SERVICE_CAPS,
+        with_address=False,
+        merge_cv29=False,
+        include_sweep=include_sweep,
+        zimo_only=zimo_specific_cvs(CATALOG),
+        zimo_only_reason=reason_zimo_only_not_zimo(PIKO),
+    )
+    return {row.num: row for row in rows}
+
+
+def test_another_makes_plan_skips_zimo_only_rows_unnamed():
+    # The plan a diff still builds, and the one a restore will build again
+    # once it is allowed onto such a decoder.
+    rows = _piko_plan(include_sweep=False)
     for cv in (56, 251):
-        assert rows[cv]["action"] == "skip"
-        assert rows[cv]["reason"] == reason_zimo_only_not_zimo(PIKO)
+        assert (rows[cv].action, rows[cv].reason) == ("skip", reason_zimo_only_not_zimo(PIKO))
         # The file's ZIMO name is not repeated for a decoder that is not one.
-        assert rows[cv]["name"] == ""
-    assert not {write.cv for write in fake.writes} & {56, 250, 251, 252, 253}
+        assert rows[cv].name == ""
 
 
-def test_include_sweep_writes_a_zimo_only_row_without_zimos_range(monkeypatch, tmp_path):
+def test_include_sweep_plans_a_zimo_only_row_without_zimos_range():
     # CV56 = 150 is outside ZIMO's 0..99 for reg_pi. On a PIKO that bound is
-    # not this CV's, so it must not refuse the run.
-    fake = restore_tests.install(monkeypatch, _piko_station())
-    result = restore_tests.invoke(_piko_restore_file(tmp_path), "--yes", "--include-sweep")
-    assert result.exit_code == 0, result.stderr
-    assert 56 in {write.cv for write in fake.writes}
+    # not this CV's, so it must not refuse the plan.
+    row = _piko_plan(include_sweep=True)[56]
+    assert (row.action, row.new_value, row.name) == ("write", 150, "")
 
 
 def test_a_zimo_restore_still_refuses_a_serial_mismatch(monkeypatch, tmp_path):

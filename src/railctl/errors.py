@@ -494,8 +494,12 @@ class DecoderIdentityMismatchError(RailctlError):
     `decoder_type` are hard: no flag overrides them. A serial mismatch
     (CV251-253) is overridable only by `--confirm=<the serial just read>`,
     never by `--yes`, because restoring onto a replacement decoder is
-    legitimate and a slip of the hand is not. Takes no row in `EXIT_CODES`
-    and resolves to the base 9.
+    legitimate and a slip of the hand is not. A decoder that is not a ZIMO has
+    no CV250-253 identity at all, so CV8 is everything the gate can check on
+    it, and a restore onto one is refused with `details.reason =
+    "identity_unverifiable"`: not a mismatch that was measured, the absence
+    of anything to measure. Takes no row in `EXIT_CODES` and resolves to the
+    base 9.
     """
 
     code: ClassVar[str] = "decoder_identity_mismatch"

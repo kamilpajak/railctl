@@ -31,8 +31,17 @@ Four properties are load-bearing here rather than emergent:
   gate. A file with no serial bytes is a legitimate hole and degrades to a
   warning naming what did match; an identity CV that cannot be READ aborts
   rather than guesses. CV250-253 are identity on a ZIMO ONLY: when live CV8
-  (already equal to the file's) is not 145, the gate stops at CV8, says so in
-  the same degraded warning, and the plan uses the NMRA catalog entries alone;
+  (already equal to the file's) is not 145, the gate has nothing past CV8 to
+  check, and **the restore is refused** - `decoder_identity_mismatch`,
+  `details.reason = "identity_unverifiable"`, no override, dry run included
+  (`refuse_unverifiable`). A manufacturer ID tells a make apart, not a
+  locomotive, and a gate that passes every decoder of a make is not the gate
+  the previous sentence promises. `backup` and `diff` are untouched: they
+  write nothing to the decoder. The refusal stands until the gate can check
+  such a decoder's address against the file's (multi-manufacturer spec,
+  Decision B point 3); the code below it - the NMRA-only plan, the
+  `no_serial_for_profile` warning - is what that check will let through, and
+  is reached by no run until then;
 * **a real restore DOES write CV31/CV32, and this is the one command that
   does.** Every write goes out with the file's `page`, because on the service
   path a write to a CV in 257..512 is refused outright without one, and
@@ -218,6 +227,10 @@ SUPPRESSED_EVENT: Final[str] = "cv.write_unverified"
 REASON_IDENTITY_UNRECORDED: Final[str] = "identity_not_in_file"
 REASON_IDENTITY_MISMATCH: Final[str] = "identity_mismatch"
 REASON_SERIAL_MISMATCH: Final[str] = "serial_mismatch"
+#: CV8 matched, and nothing else about the decoder can be checked: its profile
+#: defines no serial. Not a mismatch that was measured - the absence of
+#: anything to measure - which is why it has a reason of its own.
+REASON_IDENTITY_UNVERIFIABLE: Final[str] = "identity_unverifiable"
 
 #: What every failed ending owes the operator, and the recovery that follows
 #: it. Named once and shared by the verification table and by the enrichment
@@ -479,10 +492,11 @@ def check_identity(
     CV8 is checked first, and it decides how much of the rest is identity: a
     decoder that is not a ZIMO is gated on CV8 alone, because CV250-253 are
     ZIMO's type and serial and another make's settings (see `IdentityCheck`).
-    That is a weaker gate, said out loud by the degraded warning, never a
-    silent pass - and an older file of such a decoder, whose `decoder_type`
-    and `serial_bytes` were written from those settings, is neither refused
-    nor passed on them.
+    That is a weaker gate, and its result says so (`degraded`, `zimo =
+    False`) - and an older file of such a decoder, whose `decoder_type` and
+    `serial_bytes` were written from those settings, is neither refused nor
+    passed on them. What a run does with a decoder gated that weakly is not
+    decided here: `refuse_unverifiable` refuses it.
     """
     decoder = document.decoder
     values: dict[str, int] = {}
@@ -521,6 +535,45 @@ def check_identity(
             )
         values[field] = live
     return _check_serial(station, decoder, values, confirm_token=confirm_token)
+
+
+def refuse_unverifiable(identity: IdentityCheck) -> None:
+    """Refuse a restore onto a decoder the gate could identify by make alone.
+
+    Owner decision of 2026-12-04 (multi-manufacturer spec, open question 1):
+    until the gate can check a serial-less decoder's address against the
+    file's, a restore onto one is refused in code rather than left to a
+    written rule. CV8 equal to the file's says "a PIKO", never "this PIKO",
+    and service mode writes whatever stands on the programming track.
+
+    Raised for the dry run too: a dry run is this command's plan, and a plan
+    for a restore that will be refused is a plan for nothing - `diff` is the
+    command that compares without intending to write. No flag reaches this,
+    by design: `--confirm` answers the serial question, and there is no serial
+    to ask it of.
+
+    A ZIMO never reaches the `raise`: its gate ran in full, serial half
+    included or degraded as the file allowed, exactly as before.
+    """
+    if identity.zimo:
+        return
+    raise DecoderIdentityMismatchError(
+        f"CV8 = {identity.manufacturer_id} matched the file, but that is all a restore can "
+        f"check on this decoder: it is not a ZIMO (CV8 is not {ZIMO_MANUFACTURER_ID}), so "
+        f"CV250-253 are its settings rather than a decoder type and serial, and nothing "
+        f"tells it apart from another decoder of the same make. A restore writes whatever "
+        f"stands on the programming track, so it is refused here rather than run on a "
+        f"decoder it cannot identify; no flag overrides this and nothing was written. "
+        f"`railctl backup` and `railctl diff` still work on this decoder",
+        hint="use `railctl diff` with this file to see what differs from the decoder; a "
+        "restore onto a decoder without a serial waits for the address check a later "
+        "release adds",
+        details={
+            "reason": REASON_IDENTITY_UNVERIFIABLE,
+            "manufacturer_id": identity.manufacturer_id,
+            "profile": profile_id(identity.manufacturer_id),
+        },
+    )
 
 
 def _check_serial(
@@ -646,6 +699,9 @@ class _RestoreRun:
         self.identity = check_identity(
             station, self.plan.document, confirm_token=self.plan.invocation.confirm_token
         )
+        # Before anything else is read, planned or printed: a decoder the gate
+        # knows by make alone is not restored onto, dry run or not.
+        refuse_unverifiable(self.identity)
         # From here on the catalog is the one that applies to the decoder the
         # gate just read: ZIMO's whole catalog on a ZIMO, the NMRA entries on
         # anything else - so a ZIMO range is never enforced on, and a ZIMO
