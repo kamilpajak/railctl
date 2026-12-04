@@ -224,8 +224,8 @@ _CONFIRM_REASONS: Final[dict[int, str]] = {
     17: "the high byte of the extended address pair",
     18: "the low byte of the extended address pair",
     29: "the configuration register - address mode, direction and RailCom hang on its bits",
-    31: "a ZIMO index-page selector - later indexed CV reads and writes land where it points",
-    32: "a ZIMO index-page selector - later indexed CV reads and writes land where it points",
+    31: "an index-page selector - later indexed CV reads and writes land where it points",
+    32: "an index-page selector - later indexed CV reads and writes land where it points",
     144: "the ZIMO MX programming lock (a confirmation-jingle setting on MS decoders)",
 }
 

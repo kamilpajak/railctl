@@ -20,6 +20,7 @@ up in one place.
 from __future__ import annotations
 
 import json
+import re
 
 import pytest
 from typer.testing import CliRunner
@@ -41,7 +42,7 @@ from railctl.catalog import (
     profile_id,
     zimo_specific_cvs,
 )
-from railctl.cli.commands.cv import WARNING_ZIMO_NAMES_WITHHELD
+from railctl.cli.commands.cv import WARNING_ZIMO_NAMES_WITHHELD, _confirm_question
 from railctl.cli.commands.restore import DEGRADED_NO_SERIAL_FOR_PROFILE, WARNING_IDENTITY_DEGRADED
 from railctl.cli.main import app
 from railctl.errors import DecoderNotRespondingError
@@ -91,6 +92,64 @@ def _warnings(result, name: str) -> list[dict[str, object]]:
 
 def test_exactly_the_nmra_standard_entries_are_marked_nmra():
     assert {num for num, entry in CATALOG.items() if entry.nmra} == NMRA_CVS
+
+
+#: A maker's name, a ZIMO model family (MS, MX, MN, MS450 ...), ZIMO's CV8
+#: value, or ZIMO's HLU - wording that belongs to one make and so may not sit
+#: in an entry every make is shown.
+ONE_MAKES_WORDING = re.compile(r"zimo|piko|esu\b|lenz|\bM[SXN]\d*\b|\b145\b|\bHLU\b", re.IGNORECASE)
+
+#: The only bounds S-9.2.2 itself sets among the curated NMRA CVs: the short
+#: address (1-127) and the long address's high byte (192-231). Written out,
+#: not derived - a ZIMO bound added to an NMRA entry would refuse a legal
+#: write on another make.
+NMRA_BOUNDS = {1: (1, 127), 17: (192, 231)}
+
+
+def test_no_nmra_entry_is_described_in_one_makes_words():
+    # `nmra = true` hands the whole entry to every make. CV8 said "145 = ZIMO"
+    # and CV28 "POM readback needs value 3" (ZIMO's recommendation) to a PIKO.
+    offenders = {
+        num: entry.desc
+        for num, entry in CATALOG.items()
+        if entry.nmra and ONE_MAKES_WORDING.search(f"{entry.slug} {entry.desc}")
+    }
+    assert offenders == {}
+
+
+def test_the_wording_guard_would_catch_what_the_audit_removed():
+    # The guard is only worth its regex if the removed wording trips it.
+    for old in (
+        "145 = ZIMO. Writing 8 factory-resets. Never restored",
+        "MS family: number of Motorola subsequent addresses",
+        "MX62 HLU direction bits",
+        "ZIMO extended function-mapping selector",
+    ):
+        assert ONE_MAKES_WORDING.search(old), old
+
+
+def test_the_two_reworded_entries_say_the_standards_meaning():
+    assert "manufacturer ID" in CATALOG[8].desc
+    assert "channel 2" in CATALOG[28].desc
+    assert "needs value 3" not in CATALOG[28].desc
+    # CV7's encoding is the maker's: a PIKO's 21 is firmware 1.21, not "21".
+    assert "Firmware version" not in CATALOG[7].desc
+
+
+def test_the_only_bounds_on_nmra_entries_are_the_standards_own():
+    bounded = {
+        num: (entry.min, entry.max)
+        for num, entry in CATALOG.items()
+        if entry.nmra and (entry.min, entry.max) != (0, 255)
+    }
+    assert bounded == NMRA_BOUNDS
+
+
+@pytest.mark.parametrize("cv", [1, 17, 18, 29, 31, 32])
+def test_the_confirmation_for_an_nmra_cv_names_no_make(cv):
+    # The question is asked before CV8 is read, of whatever decoder is there;
+    # CV31/CV32 are S-9.2.2's index selectors, not ZIMO's.
+    assert not ONE_MAKES_WORDING.search(_confirm_question(cv, 0))
 
 
 def test_the_serial_and_type_cvs_are_zimo_specific():
