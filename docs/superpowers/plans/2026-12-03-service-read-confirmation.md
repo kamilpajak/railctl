@@ -1536,11 +1536,17 @@ and under `### Fixed` (create the heading after `### Added` if it does not exist
 
 ### Task 7: The hardware test - read-only, announced, run later on the PIKO
 
-**Files:** Create `tests/hardware/test_service_read_confirmation.py`.
+**Files:** Create `tests/hardware/test_service_read_confirmation.py`, and the two pure helper modules it reads the wire and the envelopes through - `tests/hardware/read_places.py` and `tests/hardware/read_outcomes.py` - with the tests that run them without the bench: `tests/station/test_hardware_read_places.py` and `tests/cli/test_hardware_read_outcomes.py`. The helpers and their tests are not repeated here; the committed files are the text.
 
 Stages 2-4 use nothing this plan adds; they can be run on `main` as it is today by copying this one file in, and they answer the question even if Tasks 2-5 are never merged. Stage 5 needs Task 5 - on `main` every stage-5 call is a usage error (`No such option`), and stage 5 FAILS on that rather than passing with nothing measured.
 
 **No stage may pass on zero measurements.** Every stage counts the reads that produced a VALUE and fails when that count is 0; a whole-command failure (port busy, station not found, a usage error) is a failed stage, never a skipped row. A run that measured nothing must not reach Task 8 looking like a clean run - that is the broken-instrument-recorded-as-absence failure CLAUDE.md forbids, aimed at this test itself.
+
+**Corrected after review, 2026-12-04, before any bench run.** The file as first written here had three defects in what it would have RECORDED, each a broken instrument producing a fact:
+
+- *Place in session was read off the argv.* `cv_read_many` sorts its specs (`programming.py`, `ordered = sorted(...)`), so the reads go out in ascending CV order whatever order is asked for, and `cv read` puts the rows back in request order. The file rotated the request "so each CV takes each position in turn" and labelled a row by its index: in three of four rotations the wrong CVs were marked session-first, and nothing on the wire had rotated at all. Place now comes from `tests/hardware/read_places.py`, which models the real order (lowest CV alone in the first session, the rest in batches; under `--confirm-reads` two passes, or CV-spacer-CV for a session of one) and is held against the real `cv_read_many` over a scripted transport. The rotation is gone, and so is its claim: **in stages 3 and 5 a CV's place is fixed by its number** - CV1 is always the invocation's first read, CV7 always the first read of the batch - so those stages cannot separate "CV1 fails" from "the first read fails". Stages 2 and 4, where each CV is the first read of its own invocation, are the comparison.
+- *A `61 13` that was retried and then answered was counted as a clean value.* A new process retries its first read once (`_retry_once_for_unknown_gap`) and the row is then a plain `ok`; the only trace is the `service.session_retried` warning. Every stage now reads it: the token is `61 13 then <value>`, it counts among the reads that did not simply answer, and stage 4 keeps it out of the timing table (two sessions and a gap).
+- *A whole-command failure was copied onto every CV.* When no requested CV produces a value `cv read` prints no rows and exits with the first CV's error. That code is now recorded once, against the invocation (`watched_whole_failures`, `confirmed_whole_failures`), and credited to the first CV only when the envelope names it; a whole-command `cv_read_unconfirmed` keeps its `reason` and `reads` from `error.details`.
 
 - [ ] **Step 1: Create the file**
 
@@ -1577,14 +1583,34 @@ decoder's? Stages 2-4 need nothing this plan adds and can run on any railctl fro
        second read cannot catch. It is never a reason to change the constant.
        `61 13` is NOT that failure - it is the station saying it could not read,
        which is honest - and is counted, not failed.
-    3. CV1, CV7, CV29 and CV251 read together, many times, in a rotating order:
-       does any CV ever answer with two different values, and does a failure or a
-       disagreement sit at the start of its session? (2026-12-03: CV251 read 0 once
-       and 61 13 the next time; CV1, CV7 and CV29 each failed 61 13 once and then
-       answered.)
+    3. CV1, CV7, CV29 and CV251 read together, many times: does any CV ever answer
+       with two different values, and does a failure sit at the start of a session?
+       (2026-12-03: CV251 read 0 once and 61 13 the next time; CV1, CV7 and CV29
+       each failed 61 13 once and then answered.)
     4. the wall time of each single read against its value - a byte-wise scan from 0
        would take longer for larger values; a bit-wise read would not
     5. the same CVs with --confirm-reads: how often a confirmation disagrees
+
+WHAT STAGES 3 AND 5 CANNOT SEPARATE
+railctl sends a batch in ASCENDING CV order whatever order is asked for: the lowest
+CV alone in the invocation's first session, the rest in a second one
+(tests/hardware/read_places.py, checked against the real read in
+tests/station/test_hardware_read_places.py). So CV1 is always the invocation's first
+read and CV7 always the first read of the batch session - a CV's place is fixed by
+its number, and asking in another order changes only the order of the rows printed.
+"CV1 fails" and "the first read fails" are therefore ONE observation in these two
+stages. The comparison is stages 2 and 4, where each CV is read alone and so is the
+first read of its own invocation.
+
+THE RETRY THAT WOULD OTHERWISE HIDE A 61 13
+Each `cv read` here is a new process, and a new process retries its FIRST read once
+after a `61 13` (it cannot know when the last session closed). When the retry
+answers, the row is a plain `ok` - "failed 61 13, then answered", the 2026-12-03
+symptom itself, would be counted as a clean value. The envelope says so in a
+`service.session_retried` warning, and every stage reads it
+(tests/hardware/read_outcomes.py): such a read is recorded as `61 13 then <value>`,
+counted as a failure at its place, and kept out of stage 4's timing table (it cost
+two sessions and the gap between them).
 
 THIS FILE WRITES NOTHING TO THE DECODER. It never passes --page, and no command in it
 can write a CV. If any stage's output shows a write, stop and record it - that is a
@@ -1610,6 +1636,17 @@ from typer.testing import CliRunner
 
 from railctl.cli.main import app
 from railctl.exit_codes import PARTIAL_EXIT_CODE
+from tests.hardware.read_outcomes import (
+    NOT_ON_THE_WIRE,
+    RETRIED,
+    first_cv_of_whole_failure,
+    measure,
+    single_token,
+    token_for,
+    value_of,
+    whole_failure,
+)
+from tests.hardware.read_places import first_read_places, wire_sessions
 
 pytestmark = pytest.mark.hardware
 
@@ -1674,64 +1711,13 @@ def _require_stage_1(bench_config) -> None:
         pytest.skip("stage 1 has not run in this invocation - run the whole file")
 
 
-#: Error codes that ARE a measurement of the CV: the station tried the decoder and
-#: reported an outcome for it. A whole-command failure with any other code -
-#: port_busy, station not found, a usage error, a short - means the instrument
-#: never got to the decoder, and counting it as an outcome would let a broken
-#: instrument pass for a clean run.
-DECODER_OUTCOMES = frozenset({"decoder_no_ack", "decoder_not_responding", "cv_read_unconfirmed"})
-
-
-def _rows(result) -> list[dict]:
-    """The `cvs` rows of a `cv read` run. When the whole command failed (no
-    stdout envelope), one synthetic row carrying the error code - but only if
-    that code is a decoder outcome. Anything else FAILS the stage here: this
-    invocation measured nothing, and skipping it would let a stage pass on
-    zero readings."""
-    if result.stdout.strip():
-        return json.loads(result.stdout)["result"]["cvs"]
-    lines = result.stderr.strip().splitlines()
-    if not lines:
-        pytest.fail(f"exit {result.exit_code} with no output at all: nothing was measured")
-    code = json.loads(lines[-1])["code"]
-    if code not in DECODER_OUTCOMES:
-        pytest.fail(
-            f"the whole command failed with {code} (exit {result.exit_code}): the "
-            f"instrument never reached the decoder, so this invocation measured nothing"
-        )
-    return [{"cv": None, "status": "failed", "error": code}]
-
-
-def _outcome(row: dict) -> str:
-    """One row as a short token: the value, or the error code."""
-    if row.get("status") == "ok":
-        return str(row["value"])
-    return row.get("error") or row.get("status", "?")
-
-
 def _require_values(tokens, what: str) -> int:
     """Fail the stage when not one read produced a value; return how many did.
     A stage that saw only `61 13` measured the station's honesty, not whether
     its values are right, and must not read as a clean run in Task 8."""
-    values = sum(1 for token in tokens if token.isdigit())
+    values = sum(1 for token in tokens if value_of(token) is not None)
     assert values, f"{what}: no read produced a VALUE, so nothing here was measured"
     return values
-
-
-def _rotated(cvs: tuple[int, ...], repeat: int) -> tuple[int, ...]:
-    """`cvs` rotated by `repeat`, so each CV takes each position in turn and a
-    CV's outcomes are not confounded with its place in the session."""
-    shift = repeat % len(cvs)
-    return cvs[shift:] + cvs[:shift]
-
-
-def _session_place(position: int) -> str:
-    """Where a read at this index of one invocation sits in its session. A
-    fresh invocation reads its FIRST CV alone, in a session of its own
-    (`_read_specs_in_service_sessions`, the unknown-gap retry), and the rest in
-    one batch session - so index 0 and index 1 are each the first read of a
-    session, and every later index is not."""
-    return "first" if position <= 1 else "later"
 
 
 def test_1_doctor_establishes_the_service_encodings(bench_config, observations):
@@ -1763,12 +1749,18 @@ def test_2_cv8_alone_never_reads_as_a_wrong_value(bench_config, observations):
     for _ in range(REPEATS):
         start = time.monotonic()
         result = _run("cv", "read", "8", "--mode", "service", "--format", "json")
-        seen.append((_outcome(_rows(result)[0]), time.monotonic() - start))
+        seen.append((single_token(measure(result)), time.monotonic() - start))
     observations["cv8"] = seen
     print(f"\nCV8 outcomes: {Counter(token for token, _ in seen)}")
     observations["cv8_values"] = _require_values([token for token, _ in seen], "stage 2")
-    wrong = [token for token, _ in seen if token.isdigit() and int(token) != EXPECTED_CV8]
-    consistent = bool(wrong) and len(wrong) == observations["cv8_values"] and len(set(wrong)) == 1
+    observations["cv8_retried"] = sum(1 for token, _ in seen if token.startswith(RETRIED))
+    print(
+        f"first read answered 61 13 and was read again: {observations['cv8_retried']} of "
+        f"{REPEATS} invocations"
+    )
+    values = [value for token, _ in seen if (value := value_of(token)) is not None]
+    wrong = [value for value in values if value != EXPECTED_CV8]
+    consistent = bool(wrong) and len(wrong) == len(values) and len(set(wrong)) == 1
     observations["cv8_wrong_kind"] = (
         "consistent" if consistent else "intermittent" if wrong else "none"
     )
@@ -1783,53 +1775,82 @@ def test_2_cv8_alone_never_reads_as_a_wrong_value(bench_config, observations):
 
 def test_3_no_watched_cv_answers_with_two_different_values(bench_config, observations):
     _require_stage_1(bench_config)
+    # Asked for in ascending order, which is the order they are sent in anyway:
+    # row `index` is then also the order of the CVs' first reads on the wire.
+    order = tuple(sorted(WATCHED_CVS))
+    places = first_read_places(order)
+    sessions = wire_sessions(order)
     _gate(
-        f"STAGE 3 of 5 - CV{', CV'.join(map(str, WATCHED_CVS))} read together, "
-        f"{REPEATS} times in a rotating order,\none invocation each, then "
-        f"CV{UNVERIFIED_CV} once for the record."
+        f"STAGE 3 of 5 - CV{', CV'.join(map(str, order))} read together, {REPEATS} times, "
+        f"one invocation each,\nthen CV{UNVERIFIED_CV} once for the record.\n"
+        f"On the wire, every time: {sessions} - one list per session. A CV's place is "
+        "fixed by its number;\nstage 4 is where each CV is a first read."
     )
-    per_cv: dict[int, list[str]] = {cv: [] for cv in WATCHED_CVS}
-    #: (invocation, index in it, first-or-later in its session, CV, outcome)
-    placed: list[tuple[int, int, str, int, str]] = []
+    per_cv: dict[int, list[str]] = {cv: [] for cv in order}
+    #: one entry per read that was ON THE WIRE and reported: the invocation,
+    #: the CV, the place of its read in the session, and the outcome token
+    placed: list[dict] = []
+    whole_failures: list[dict] = []
     for repeat in range(REPEATS):
-        order = _rotated(WATCHED_CVS, repeat)
         result = _run(
             "cv", "read", ",".join(map(str, order)), "--mode", "service", "--format", "json"
         )
-        rows = _rows(result)
-        if rows[0]["cv"] is None:
-            for index, cv in enumerate(order):
-                per_cv[cv].append(rows[0]["error"])
-                placed.append((repeat, index, _session_place(index), cv, rows[0]["error"]))
+        reading = measure(result)
+        if reading["rows"] is None:
+            whole_failures.append(whole_failure(repeat, order, reading["whole"]))
+            first = first_cv_of_whole_failure(order, reading["whole"])
+            if first is not None:
+                code = reading["whole"]["code"]
+                per_cv[first].append(code)
+                placed.append(
+                    {"invocation": repeat, "cv": first, "place": places[first], "outcome": code}
+                )
             continue
+        rows = reading["rows"]
         assert [row["cv"] for row in rows] == list(order), (
-            "cv read did not report the CVs in the order given; the positions recorded "
+            "cv read did not report the CVs in the order given; the places recorded "
             "below would be wrong"
         )
         for index, row in enumerate(rows):
-            per_cv[row["cv"]].append(_outcome(row))
-            placed.append((repeat, index, _session_place(index), row["cv"], _outcome(row)))
-    unverified = _rows(
-        _run("cv", "read", str(UNVERIFIED_CV), "--mode", "service", "--format", "json")
+            token = token_for(row, retried=reading["retried"] and index == 0)
+            per_cv[row["cv"]].append(token)
+            if row.get("status") == NOT_ON_THE_WIRE:
+                continue
+            placed.append(
+                {
+                    "invocation": repeat,
+                    "cv": row["cv"],
+                    "place": places[row["cv"]],
+                    "outcome": token,
+                }
+            )
+    unverified = single_token(
+        measure(_run("cv", "read", str(UNVERIFIED_CV), "--mode", "service", "--format", "json"))
     )
     observations["watched"] = per_cv
+    observations["watched_wire"] = sessions
     observations["watched_placed"] = placed
+    observations["watched_whole_failures"] = whole_failures
     observations["watched_values"] = _require_values(
         [token for tokens in per_cv.values() for token in tokens], "stage 3"
     )
-    observations["cv125_meaning_unverified"] = _outcome(unverified[0])
+    observations["cv125_meaning_unverified"] = unverified
     observations["variant"] = {"cv7": per_cv[7], "article": ARTICLE or "not given"}
     for cv, tokens in per_cv.items():
-        print(f"CV{cv}: {Counter(tokens)}")
-    print("\nnon-value outcomes by place in session:")
-    print(f"  {Counter(place for _, _, place, _, token in placed if not token.isdigit())}")
-    unverified_token = observations["cv125_meaning_unverified"]
-    print(f"CV{UNVERIFIED_CV} (meaning unverified, read only): {unverified_token}")
-    split = {
-        cv: sorted({token for token in tokens if token.isdigit()})
-        for cv, tokens in per_cv.items()
-        if len({token for token in tokens if token.isdigit()}) > 1
-    }
+        print(f"CV{cv} ({places[cv]}): {Counter(tokens)}")
+    # A token that is not a bare number is a read that did not simply answer:
+    # an error, or `61 13 then <value>`. The denominator is printed with it.
+    print("\nreads on the wire, by place in session:")
+    print(f"  {Counter(entry['place'] for entry in placed)}")
+    print("of those, reads that did not simply answer with a value:")
+    print(f"  {Counter(entry['place'] for entry in placed if not entry['outcome'].isdigit())}")
+    print(f"invocations in which NO CV produced a value: {whole_failures}")
+    print(f"CV{UNVERIFIED_CV} (meaning unverified, read only): {unverified}")
+    split = {}
+    for cv, tokens in per_cv.items():
+        values = sorted({value for token in tokens if (value := value_of(token)) is not None})
+        if len(values) > 1:
+            split[cv] = values
     assert not split, (
         f"these CVs answered with more than one VALUE: {split}. At most one of each can "
         f"be the decoder's - the station reported the others as ok."
@@ -1839,8 +1860,11 @@ def test_3_no_watched_cv_answers_with_two_different_values(bench_config, observa
 def test_4_read_time_against_value(bench_config, observations):
     """An observation, not a check: it prints and never fails on what it sees.
 
-    Each CV is read alone, so every timing carries the same fixed cost (one
-    session, one gap) and differs only in what the station did for the value.
+    Each CV is read alone, by a new process, so every read that simply
+    answers carries the same fixed cost (one session) and differs only in what
+    the station did for the value. A first read that answered `61 13` and was
+    read again cost two sessions and the gap between them: it is listed apart
+    and never enters the table.
     """
     _require_stage_1(bench_config)
     _gate(
@@ -1852,14 +1876,19 @@ def test_4_read_time_against_value(bench_config, observations):
         for _ in range(3):
             start = time.monotonic()
             result = _run("cv", "read", str(cv), "--mode", "service", "--format", "json")
-            timed.append((_outcome(_rows(result)[0]), cv, time.monotonic() - start))
+            timed.append((single_token(measure(result)), cv, time.monotonic() - start))
     observations["timing"] = timed
-    # It does not judge the values, but a timing table with no values in it
-    # answers nothing about time against value.
-    _require_values([token for token, _, _ in timed], "stage 4")
+    # It does not judge the values, but a timing table with no single-session
+    # value in it answers nothing about time against value.
+    clean = [entry for entry in timed if entry[0].isdigit()]
+    assert clean, "stage 4: no read simply answered with a VALUE, so no time was measured"
     print("\nsingle-read wall times, sorted by value (value, CV, seconds):")
-    for token, cv, seconds in sorted(timed, key=lambda t: (not t[0].isdigit(), t[0].zfill(3))):
+    for token, cv, seconds in sorted(clean, key=lambda entry: int(entry[0])):
         print(f"  {token:>24}  CV{cv:<4} {seconds:6.2f}")
+    print("\nNOT comparable with the table (an error, or a 61 13 and a second session):")
+    for token, cv, seconds in timed:
+        if not token.isdigit():
+            print(f"  {token:>24}  CV{cv:<4} {seconds:6.2f}")
     print(
         "\nA byte-wise scan from 0 costs one verify per candidate value, so a read of "
         "~160 takes many seconds longer than a read of ~3; a bit-wise read takes about "
@@ -1869,58 +1898,85 @@ def test_4_read_time_against_value(bench_config, observations):
 
 def test_5_confirmed_reads_say_how_often_two_reads_disagree(bench_config, observations):
     _require_stage_1(bench_config)
+    cvs = tuple(sorted((8, *WATCHED_CVS)))
+    places = first_read_places(cvs)
+    sessions = wire_sessions(cvs, confirmed=True)
     _gate(
-        f"STAGE 5 of 5 - CV8 and CV{', CV'.join(map(str, WATCHED_CVS))} with "
-        f"--confirm-reads, {REPEATS} times.\n"
+        f"STAGE 5 of 5 - CV{', CV'.join(map(str, cvs))} with --confirm-reads, "
+        f"{REPEATS} times.\n"
         "Each CV is read twice per session (plus a spacer when needed): about twice "
-        "stage 3's time."
+        f"stage 3's time.\nOn the wire, every time: {sessions} - one list per session."
     )
-    cvs = (8, *WATCHED_CVS)
-    tokens: dict[int, list[str]] = {}
-    #: every cv_read_unconfirmed row: the invocation, the CV, its index in the
-    #: invocation, first-or-later in its session, the REASON_* code, every byte
-    #: measured, and every other outcome of the same invocation (did it also meet
-    #: `61 13`? - Task 8 asks, to choose between default and on-evidence confirmation)
+    tokens: dict[int, list[str]] = {cv: [] for cv in cvs}
+    #: every cv_read_unconfirmed: the invocation, the CV, the place of the CV's
+    #: FIRST read in its session (the confirming read is never a first read),
+    #: the REASON_* code, every byte measured, and every other outcome of the
+    #: same invocation (did it also meet `61 13`? - Task 8 asks, to choose
+    #: between default and on-evidence confirmation). `same_invocation` is None
+    #: when the whole command failed: the envelope then names one CV only.
     unconfirmed: list[dict] = []
+    whole_failures: list[dict] = []
+    spec = ",".join(map(str, cvs))
     for repeat in range(REPEATS):
-        order = _rotated(cvs, repeat)
-        spec = ",".join(map(str, order))
         result = _run(
             "cv", "read", spec, "--confirm-reads", "--mode", "service", "--format", "json"
         )
-        rows = _rows(result)
-        if rows[0]["cv"] is None:
-            # Every CV failed with a decoder outcome: record it on each, never skip it.
-            for cv in order:
-                tokens.setdefault(cv, []).append(rows[0]["error"])
+        reading = measure(result)
+        if reading["rows"] is None:
+            whole = reading["whole"]
+            whole_failures.append(whole_failure(repeat, cvs, whole))
+            first = first_cv_of_whole_failure(cvs, whole)
+            if first is not None:
+                tokens[first].append(whole["code"])
+            if whole["code"] == "cv_read_unconfirmed":
+                # No row carries it, so the error envelope is the only record
+                # of the reason and the bytes - kept, under the same keys.
+                named = whole["details"].get("cv")
+                entry = {
+                    "invocation": repeat,
+                    "cv": named,
+                    "place": places.get(named),
+                    "reason": whole["details"].get("reason"),
+                    "reads": whole["details"].get("reads"),
+                    "same_invocation": None,
+                }
+                unconfirmed.append(entry)
+                print(f"UNCONFIRMED (whole command) {entry}")
             continue
-        assert [row["cv"] for row in rows] == list(order), (
-            "cv read did not report the CVs in the order given; the positions recorded "
+        rows = reading["rows"]
+        assert [row["cv"] for row in rows] == list(cvs), (
+            "cv read did not report the CVs in the order given; the places recorded "
             "below would be wrong"
         )
-        for index, row in enumerate(rows):
-            tokens.setdefault(row["cv"], []).append(_outcome(row))
+        same_invocation = [
+            token_for(row, retried=reading["retried"] and index == 0)
+            for index, row in enumerate(rows)
+        ]
+        for row, token in zip(rows, same_invocation, strict=True):
+            tokens[row["cv"]].append(token)
             if row.get("status") == "ok":
                 assert row["confirmed"] is True, row
             if row.get("error") == "cv_read_unconfirmed":
                 entry = {
                     "invocation": repeat,
                     "cv": row["cv"],
-                    "index": index,
-                    "place": _session_place(index),
+                    "place": places[row["cv"]],
                     "reason": row["unconfirmed_reason"],
                     "reads": row["reads"],
-                    "same_invocation": [_outcome(other) for other in rows],
+                    "same_invocation": same_invocation,
                 }
                 unconfirmed.append(entry)
                 print(f"UNCONFIRMED {entry}")
     observations["confirmed"] = tokens
+    observations["confirmed_wire"] = sessions
     observations["unconfirmed"] = unconfirmed
+    observations["confirmed_whole_failures"] = whole_failures
     observations["confirmed_values"] = _require_values(
         [token for seen in tokens.values() for token in seen], "stage 5"
     )
     for cv, seen in sorted(tokens.items()):
-        print(f"CV{cv}: {Counter(seen)}")
+        print(f"CV{cv} ({places[cv]}): {Counter(seen)}")
+    print(f"invocations in which NO CV produced a value: {whole_failures}")
     # N for Task 8: reads that returned a value. A confirmed `ok` row is two
     # such reads; stage 4 is excluded because it re-reads the same CVs to time
     # them, not to count wrong values.
@@ -1930,7 +1986,7 @@ def test_5_confirmed_reads_say_how_often_two_reads_disagree(bench_config, observ
         + 2 * observations["confirmed_values"]
     )
     print(f"\nTHE RECORD\n{json.dumps(observations, indent=2, default=str)}")
-    wrong = [token for token in tokens.get(8, []) if token.isdigit() and int(token) != EXPECTED_CV8]
+    wrong = [value for token in tokens[8] if (value := value_of(token)) not in (None, EXPECTED_CV8)]
     assert not wrong, f"a CONFIRMED CV8 read {wrong}: two reads agreed on a wrong value"
 ```
 
@@ -1947,7 +2003,7 @@ Expected: ruff clean and `5 tests collected` (both measured on the file as writt
 - [ ] **Step 3: Commit**
 
 ```
-git add tests/hardware/test_service_read_confirmation.py
+git add tests/hardware/test_service_read_confirmation.py tests/hardware/read_places.py tests/hardware/read_outcomes.py tests/station/test_hardware_read_places.py tests/cli/test_hardware_read_outcomes.py
 git commit -m "test(hardware): measure whether the YD7010 ever reports a wrong service-mode byte" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
 
@@ -1971,7 +2027,7 @@ Keep the whole terminal output: stage 5 prints `THE RECORD`, the JSON Task 8 wri
 
 **Files:** Modify `docs/probe-results.md`; open a follow-up issue or plan as the table says.
 
-- [ ] **Step 1: Write the measurement into `docs/probe-results.md`,** under the section Task 1 added, as a new `###` subsection dated the day of the run: the stage 2 counts for CV8 (value vs `61 13`) and `cv8_wrong_kind`, stage 3's per-CV counts and its non-value outcomes by place in session, the variant (CV7, and the article number if given), `CV125 (meaning unverified)` = its value - never under a name that asserts a meaning -, stage 4's timing table and which shape it has, stage 5's `cv_read_unconfirmed` entries with each `unconfirmed_reason`, `reads`, place and `same_invocation`, and `N_value_reads`. Quote numbers; do not summarise them into adjectives. If any stage failed its assertion, the failure message goes in verbatim.
+- [ ] **Step 1: Write the measurement into `docs/probe-results.md`,** under the section Task 1 added, as a new `###` subsection dated the day of the run: the stage 2 counts for CV8 (value vs `61 13`) and `cv8_wrong_kind`, stage 3's per-CV counts, its reads on the wire by place in session and how many of those did not simply answer (both counters - the second means nothing without the first), `cv8_retried` and every `61 13 then <value>` token, the whole-command failures of stages 3 and 5 (`watched_whole_failures`, `confirmed_whole_failures`) as invocations and never as per-CV outcomes, the variant (CV7, and the article number if given), `CV125 (meaning unverified)` = its value - never under a name that asserts a meaning -, stage 4's timing table and which shape it has, stage 5's `cv_read_unconfirmed` entries with each `unconfirmed_reason`, `reads`, place and `same_invocation`, and `N_value_reads`. Quote numbers; do not summarise them into adjectives. If any stage failed its assertion, the failure message goes in verbatim.
 
 **N** below is `N_value_reads` from THE RECORD: the number of reads that returned a VALUE in stages 2, 3 and 5 (a confirmed `ok` row counts as two). Failed invocations, `61 13`s and stage 4's timing reads are not in it.
 
@@ -1981,11 +2037,11 @@ Keep the whole terminal output: stage 5 prints `THE RECORD`, the JSON Task 8 wri
 | --- | --- |
 | Any stage failed for want of values, or **N < 100** | **No decision.** The run measured too little to bound anything (3/N above 3 %); record what it did show, find out why reads did not return values, and re-run. Nothing about the defaults is written down as decided. |
 | Stage 2 shows CV8 reading a wrong value **consistently** (`cv8_wrong_kind: consistent` - every value the same wrong byte) | The systematic class decision 4 describes: a second read cannot catch it, so **confirmation is recorded as ineffective against it** and is not made the default on this evidence. Follow-up: the production canary (CV8 compared with a stored, externally sourced `manufacturer_id`, two complementary canaries for every bit in both states). Never resolve it by changing `EXPECTED_CV8`. |
-| An **intermittent** wrong value: stage 2 `cv8_wrong_kind: intermittent`, or stage 3 shows two different values for one CV, or stage 5 shows `cv_read_unconfirmed` with `reads_disagreed` (a disagreement IS a wrong value from one of the two reads) | The station does report wrong bytes, and a second read catches them. Follow-up plan, choosing between decision 5's two remaining options: **confirm on evidence** if every wrong value and every `reads_disagreed` in the record came from an invocation that also met `61 13` (stage 2's invocation, stage 3's `watched_placed`, stage 5's `same_invocation`); **confirmation by DEFAULT** otherwise - for `cv read`, `backup`, `diff`, and restore's live probe and stage verification (single reads today, decision 6), with `--no-confirm-reads` to opt out (`negatable=True` on the row); `railctl/backup/v1` gains a `read_confirmation` field the reader tolerates when absent; doctor D9 reads confirmed. Either way, add the production canary. |
+| An **intermittent** wrong value: stage 2 `cv8_wrong_kind: intermittent`, or stage 3 shows two different values for one CV, or stage 5 shows `cv_read_unconfirmed` with `reads_disagreed` (a disagreement IS a wrong value from one of the two reads) | The station does report wrong bytes, and a second read catches them. Follow-up plan, choosing between decision 5's two remaining options: **confirm on evidence** if every wrong value and every `reads_disagreed` in the record came from an invocation that also met `61 13` (stage 2's invocation, stage 3's `watched_placed`, stage 5's `same_invocation`; a `61 13 then <value>` token IS such an invocation); **confirmation by DEFAULT** otherwise - for `cv read`, `backup`, `diff`, and restore's live probe and stage verification (single reads today, decision 6), with `--no-confirm-reads` to opt out (`negatable=True` on the row); `railctl/backup/v1` gains a `read_confirmation` field the reader tolerates when absent; doctor D9 reads confirmed. Either way, add the production canary. |
 | No wrong value and no disagreement, and **N >= 2310** | Keep opt-in, decided. Record the bound: zero wrong values in N reads puts the per-read rate below about 3/N at 95 % confidence (rule of three), so a 77-CV backup expects at most 77 x 3/N <= 0.1 wrong bytes - for this decoder on this bench, not zero, and not for other decoders. |
 | No wrong value and no disagreement, but **100 <= N < 2310** | **Not decided.** With the default REPEATS=10, N is about 150, and 3/N is about 2 %: a 77-CV backup could still expect one or two wrong `ok` bytes, and a 1024-CV sweep about twenty, so a clean run does not rule out the risk this plan exists for. Record the bound and the expected wrong bytes per 77-CV backup (77 x 3/N) and per 1024-CV sweep, write "keep opt-in" as the status quo pending a decision - NOT as a decision - and open a follow-up: either a longer run sized for N >= 2310 (`RAILCTL_CONFIRM_REPEATS`, announced, with its duration from stage 4's timing), or confirm-on-evidence, which costs nothing on a clean bench. |
 | Stage 4 shows read time growing with the value | The station scans bytes: a spurious acknowledgement early in a scan returns a value LOWER than the true one, which makes 0 the most suspect value of all. Note it beside the "What is still open" paragraph on zeroes. |
-| Stage 3 and 5's place-in-session record | I3 is a hypothesis (plan, "Inferred"). If failures and disagreements sit at `first` well beyond their share of reads (index 0 and 1 are `first` - two of four in stage 3, two of five in stage 5), record I3 as supported; if not, record it as not supported by this run. Either way, record the counts, not the verdict alone. |
+| Stage 3 and 5's place-in-session record | I3 is a hypothesis (plan, "Inferred"). The record holds each read's place: `first-of-invocation` (CV1 - one read in four in stage 3, one in five in stage 5), `first-of-batch` (CV7) and `later`. **Place is fixed by CV number in these two stages** (railctl reads in ascending order whatever is asked for), so a surplus of failures at a `first-*` place is also a surplus on CV1 or CV7 and cannot be told from a property of that CV here. Set it beside stages 2 and 4, where CV8, CV29 and CV251 are each the first read of their own invocation: if they fail there as CV1 does in stage 3, record I3 as supported; if only CV1 and CV7 fail, wherever they are read, record it as a property of those CVs; if neither, as not supported by this run. A `61 13 then <value>` token is a failure at `first-of-invocation`. Either way, record the counts, not the verdict alone. |
 
 - [ ] **Step 3: Correct the unmeasured sentence** in `service_read`'s docstring (`programming.py`, "the command station retries the decoder handshake internally"): replace it with what stage 4 and 2 showed, or, if they showed nothing about retries, with "whether the command station retries internally is not established (docs/probe-results.md, <section>)".
 
