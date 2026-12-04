@@ -190,6 +190,20 @@ def test_a_short_circuit_during_confirmation_is_the_short_circuit(bench_factory,
         bench.station.programmer.service_read(29)
 
 
+def test_a_short_circuit_on_the_spacer_is_the_short_circuit(bench_factory, monkeypatch):
+    """The same rule one read earlier: a short met by the SPACER read is the
+    short, not `spacer_unanswered`. "The spacer did not answer" would send the
+    operator looking at a decoder while the track is shorted - and no second
+    read of CV29 goes out onto it."""
+    bench = _bench(bench_factory, confirmation=True)
+    _script_session(bench, [29, 8])
+    _answer(bench, monkeypatch, [14, ShortCircuit()])
+
+    with pytest.raises(ShortCircuitError):
+        bench.station.programmer.service_read(29)
+    assert bench.transport.script_pending == []
+
+
 def test_a_confirmed_group_is_read_twice_in_order_with_no_spacer(bench_factory, monkeypatch):
     """7, 8, 250, then 7, 8, 250 - the read before each confirming read is
     already a different CV, so no spacer is spent. One session."""
