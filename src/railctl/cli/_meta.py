@@ -671,6 +671,21 @@ CV_PAGE_OPT = Option(
     type="string",
     default=None,
 )
+#: Off by default: no wrong service-mode value has been measured on the
+#: reference bench, and confirming doubles the time of every read. The hardware
+#: test in docs/superpowers/plans/2026-12-03-service-read-confirmation.md is
+#: what decides whether the default moves.
+CV_READ_CONFIRM_READS_OPT = Option(
+    name="--confirm-reads",
+    help=(
+        "read every CV a second time in the same programming-track session and report "
+        "it only if both reads agree; a disagreement fails that CV with "
+        "cv_read_unconfirmed instead of reporting either value. About twice as slow. "
+        "Service mode only: a POM read is never confirmed"
+    ),
+    type="boolean",
+    default=False,
+)
 #: `cv write`'s `--page`: the same flag, the same CV31:CV32 token and the same
 #: parser as `cv read`'s, with help that says what a WRITE does with it, per
 #: track. On the programming track the station reads the pair first and puts it
@@ -816,7 +831,7 @@ _CV_READ = CommandMeta(
     exit_codes=CV_READ_EXIT_CODES,
     error_codes=CV_READ_ERROR_CODES,
     arguments=(CV_SPEC_ARG,),
-    options=(CV_READ_MODE_OPT, CV_PAGE_OPT),
+    options=(CV_READ_MODE_OPT, CV_PAGE_OPT, CV_READ_CONFIRM_READS_OPT),
     confirms=True,
 )
 CV_WRITE_CONFIRM_OPT = Option(

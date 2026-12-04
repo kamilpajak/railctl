@@ -86,6 +86,7 @@ from railctl.catalog import (
 from railctl.cli._errors import ABORTED_MESSAGE, PAGE_READ_ASSUME_YES, run
 from railctl.cli._meta import (
     CV_PAGE_OPT,
+    CV_READ_CONFIRM_READS_OPT,
     CV_READ_MODE_OPT,
     CV_SPEC_ARG,
     CV_WRITE_CONFIRM_OPT,
@@ -124,6 +125,7 @@ from railctl.errors import (
     AbortedError,
     ConfirmationRequiredError,
     CvOutOfRangeError,
+    CvReadUnconfirmedError,
     DecoderNotRespondingError,
     IndexPageRequiredError,
     PomReadUnsupportedError,
@@ -278,6 +280,7 @@ _NON_INTERACTIVE = global_option("--non-interactive")
 _CVSPEC_ARG = typer_argument(CV_SPEC_ARG)
 _MODE_OPT = typer_option(CV_READ_MODE_OPT)
 _PAGE_OPT = typer_option(CV_PAGE_OPT)
+_CONFIRM_READS_OPT = typer_option(CV_READ_CONFIRM_READS_OPT)
 _CV_ARG = typer_argument(CV_WRITE_CV_ARG)
 _VALUE_ARG = typer_argument(CV_WRITE_VALUE_ARG)
 _VERIFY_OPT = typer_option(CV_WRITE_VERIFY_OPT)
@@ -736,8 +739,13 @@ def build_cv_read(
             value = outcome.result.value
             row["status"] = STATUS_OK
             row["value"] = value
+            # `true` = a second read in the same session agreed; `null` = read
+            # once. Never `false` - two reads that disagree are a failed row
+            # with `cv_read_unconfirmed`, not a value with a doubt attached.
+            row["confirmed"] = outcome.result.confirmed
             ok_count += 1
-            result.say(f"{label} = {value}")
+            suffix = " (confirmed by a second read)" if outcome.result.confirmed else ""
+            result.say(f"{label} = {value}{suffix}")
             if entry is not None and not entry.min <= value <= entry.max:
                 # ADVISORY on read (ADDENDUM A3): the decoder's value is the
                 # measurement and the catalog is the opinion, so the row stays
@@ -772,6 +780,13 @@ def build_cv_read(
             row["status"] = STATUS_FAILED
             row["error"] = error_code(outcome.error)
             row["reason"] = str(outcome.error)
+            if isinstance(outcome.error, CvReadUnconfirmedError):
+                # Every byte measured (None for a read that produced none) and
+                # which REASON_* it was - so a caller can tell two reads that
+                # disagreed from a spacer that never answered without parsing
+                # `reason`. Only this error: other failed rows keep their shape.
+                row["reads"] = outcome.error.details.get("reads")
+                row["unconfirmed_reason"] = outcome.error.details.get("reason")
             result.say(f"{label}: failed ({error_code(outcome.error)})")
         rows.append(row)
     failed = len(rows) - ok_count
@@ -1027,6 +1042,7 @@ def register(app: typer.Typer) -> None:
         cvspec: list[str] = _CVSPEC_ARG,
         mode: str = _MODE_OPT,
         page: str | None = _PAGE_OPT,
+        confirm_reads: bool = _CONFIRM_READS_OPT,
         target: str | None = _TARGET,
         address: int | None = _ADDRESS,
         format_: str | None = _FORMAT,
@@ -1067,6 +1083,8 @@ def register(app: typer.Typer) -> None:
                 page_retry += ["--address", str(settings.address)]
             if settings.target != DEFAULT_TARGET:
                 page_retry += ["--target", settings.target]
+            if confirm_reads:
+                page_retry.append("--confirm-reads")
             if settings.assume_yes:
                 page_retry.append("--yes")
             indexed = any(cv in INDEXED_CV_RANGE for cv in cvs)
@@ -1091,26 +1109,31 @@ def register(app: typer.Typer) -> None:
                     stderr=output.stderr,
                     retry_argv=[*argv_hint, "--page", str(page)],
                 )
-            if len(cvs) > SWEEP_CONFIRM_CVS:
+            # A confirmed read is two reads, so the 60 s gate counts both.
+            reads_per_cv = 2 if confirm_reads else 1
+            if len(cvs) * reads_per_cv > SWEEP_CONFIRM_CVS:
                 # Design L6: "any sweep estimated over 60 s" is confirmed. The grammar makes
                 # `cv read 1-1024` typable today, and on this station one service read costs
                 # about SERVICE_READ_SECONDS (measured 2026-08-04, docs/probe-results.md) -
                 # so 1024 CVs is half an hour of bus traffic nobody was asked about. The
                 # figure is a floor: a silent POM attempt costs 6.7 s, so a POM-resolved
                 # sweep runs LONGER than this estimate, never shorter.
-                estimate = int(len(cvs) * SERVICE_READ_SECONDS)
+                estimate = int(len(cvs) * reads_per_cv * SERVICE_READ_SECONDS)
                 confirm(
                     f"reading {len(cvs)} CVs takes roughly {estimate} s on this station "
-                    f"(about {SERVICE_READ_SECONDS} s per service-mode read, measured; "
+                    f"(about {SERVICE_READ_SECONDS} s per service-mode read, measured"
+                    f"{', two reads per CV with --confirm-reads' if confirm_reads else ''}; "
                     f"POM is slower). Proceed",
                     settings=settings,
                     stdin=sys.stdin,
                     stderr=output.stderr,
-                    retry_argv=argv_hint,
+                    retry_argv=[*argv_hint, "--confirm-reads"] if confirm_reads else argv_hint,
                 )
             events = StationEventLog()
             station = open_station(settings, capabilities_path=capabilities_path(), on_event=events)
             try:
+                if confirm_reads:
+                    station.set_read_confirmation(True)
                 resolved = resolve_mode(ProgMode(mode), station.capabilities, operation="read")
                 if resolved is ProgMode.POM:
                     # Usage first (cheap, runnable answer), then the status
