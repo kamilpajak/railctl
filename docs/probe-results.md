@@ -3048,9 +3048,10 @@ session.
 From the wall-clock stamps of the h2 log: the last row of the collection is at 15:41:53.194, the
 first re-read row at 15:41:59.227, the last at 15:42:47.279 — the four passes, 19 re-reads in
 five sessions, took about 48 s of the 280 s. Inside a session a read took about 1.7 s whether it
-was acknowledged or not (answered rows report `elapsed_ms` 1649–1778; the stamps of two
-consecutive unacknowledged rows are 1.68 s and 1.69 s after the row before). The first row of a
-session came about 6.1 s after the last row of the previous one.
+was acknowledged or not (answered rows report `elapsed_ms` 1649–1778; an unacknowledged row
+carried no `elapsed_ms` in that build, and the stamps of four such rows are 1.72 s, 1.68 s,
+1.69 s and 1.69 s after the row before). The first row of a session came about 6.1 s after the
+last row of the previous one.
 
 ### CV8 answered on its fourth read, after the plan was made
 
