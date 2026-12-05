@@ -98,6 +98,13 @@ class RailctlError(Exception):
         super().__init__(message)
         self.hint = hint
         self.details = details or {}
+        #: How long the operation that raised this had been running, in
+        #: seconds, when its raiser timed it; `None` when nobody did. An
+        #: attribute and not a member of `details` on purpose: `details` is
+        #: published in the error envelope, and this is a measurement for
+        #: whoever catches the error (a backup's `elapsed_ms` on a row that did
+        #: not answer), not a change to what `cv read` prints.
+        self.elapsed: float | None = None
 
 
 class TransportError(RailctlError):

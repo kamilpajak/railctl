@@ -1493,3 +1493,58 @@ def test_restore_says_so_when_it_is_allowed_a_file_planned_without_cv29(monkeypa
     assert "CV29" in warning["message"]
     planned = {row["cv"] for row in envelope["result"]["cvs"] if row["action"] == "write"}
     assert set(SPEED_TABLE_CVS) <= planned
+
+
+# -- what an unanswered read cost ---------------------------------------------------------------
+
+
+def _timed(error: Exception, seconds: float) -> Exception:
+    """An error the station layer timed, as `_read_in_open_session` leaves it."""
+    error.elapsed = seconds
+    return error
+
+
+def test_ndjson_says_how_long_an_unanswered_read_took_when_the_station_layer_timed_it(
+    monkeypatch, tmp_path
+):
+    """Only `ok` lines carried `elapsed_ms`, so the cost of a read that was not
+    acknowledged could not be taken from a run - and that cost is what decides
+    how many passes are worth making."""
+    backup_tests._install(
+        monkeypatch,
+        HoleStation(
+            batch_script={
+                A: [_timed(_no_ack(A), 1.72), _timed(_no_ack(A), 1.69)],
+                B: [_no_ack(B)],
+            }
+        ),
+    )
+    result, _ = _run_ndjson(tmp_path, "--retry-passes", "1")
+    _, cv_lines, rereads = _stream(result)
+    by_cv = {line["cv"]: line for line in cv_lines}
+    assert by_cv[A]["status"] == "no_response"
+    assert by_cv[A]["elapsed_ms"] == 1720
+    (again,) = [line for line in rereads if line["cv"] == A]
+    assert (again["status"], again["elapsed_ms"]) == ("no_response", 1690)
+    # Nobody timed this one, and no number is made up for it.
+    assert by_cv[B]["status"] == "no_response"
+    assert "elapsed_ms" not in by_cv[B]
+    # An answered read is what it was: the result's own time.
+    assert by_cv[C]["elapsed_ms"] == 10
+
+
+def test_a_leading_read_that_stayed_silent_carries_the_time_of_its_last_ask(monkeypatch, tmp_path):
+    backup_tests._install(
+        monkeypatch,
+        HoleStation(
+            read_errors={32: _timed(_no_ack(32), 3.02)},
+        ),
+    )
+    result, _ = _run_ndjson(tmp_path, "--retry-passes", "0")
+    _, cv_lines, _ = _stream(result)
+    (row,) = [line for line in cv_lines if line["cv"] == 32]
+    assert (row["status"], row["attempts"], row["elapsed_ms"]) == (
+        "no_response",
+        SINGLETON_READS,
+        3020,
+    )

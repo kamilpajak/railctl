@@ -916,6 +916,24 @@ def _sessions_behind(error: RailctlError) -> int:
     return attempts if isinstance(attempts, int) and not isinstance(attempts, bool) else 1
 
 
+def _elapsed_of(result: CvResult | None, error: RailctlError | None) -> float | None:
+    """How long one read took, in seconds, or `None` when nobody timed it.
+
+    A value's time is the result's own. A read that ended without one is
+    timed by the station layer on the same clock from the same start and
+    handed over on the error (`RailctlError.elapsed`) - a service-mode read
+    whose telegram went out. Everything else is `None` and stays `None`: a
+    POM failure, a refusal ahead of the telegram, a skipped row. This command
+    does not time a read itself: from where it stands, the gap before a
+    session and the read inside it are one interval, and a number that
+    sometimes included the gap would not mean what `elapsed_ms` means on an
+    answered row.
+    """
+    if result is not None:
+        return result.elapsed
+    return None if error is None else error.elapsed
+
+
 #: One thing a collection decided because a leading read stayed silent: the
 #: warning's name, its sentence and its details.
 _Notice = tuple[str, str, dict[str, object]]
@@ -940,7 +958,7 @@ class _Collection:
         declared_page: CvPage | None,
         sweep_to: int | None = None,
         on_start: Callable[[int, ProgMode], None] | None = None,
-        on_cv: Callable[[CvRecord, CvResult | None], None] | None = None,
+        on_cv: Callable[[CvRecord, float | None], None] | None = None,
         on_notice: Callable[[str, dict[str, object]], None] | None = None,
         hole_passes: int = HOLE_PASSES,
         on_pass: Callable[[int, int, int], None] | None = None,
@@ -1261,7 +1279,7 @@ class _Collection:
         else:
             attempts = before + (1 if error is None else _sessions_behind(error))
             record = dataclasses.replace(old, attempts=attempts, retry_pass=number)
-        self._record(record, result)
+        self._record(record, result, error)
         return attempts
 
     def _note_late_answers(self, filled: list[_Fill]) -> None:
@@ -1738,7 +1756,7 @@ class _Collection:
         if isinstance(read.error, DecoderNoAckError):
             self._unacknowledged.add(read.cv)
         self._note_bench_fault(outcome)
-        self._record(record, read.result)
+        self._record(record, read.result, read.error)
 
     def _note_bench_fault(self, outcome: CvReadOutcome) -> None:
         """Remember that the collection met something no later session can
@@ -1753,13 +1771,15 @@ class _Collection:
         elif isinstance(outcome.error, BATCH_ENDING_ERRORS):
             self._bench_fault = type(outcome.error).code
 
-    def _record(self, record: CvRecord, result: CvResult | None) -> None:
+    def _record(
+        self, record: CvRecord, result: CvResult | None, error: RailctlError | None = None
+    ) -> None:
         if result is not None and self.encoding is None:
             # `cv_encoding` is the encoding of the FIRST ok read (design C4).
             self.encoding = result.encoding.name
         self.records[record.cv] = record
         if self._on_cv is not None:
-            self._on_cv(record, result)
+            self._on_cv(record, _elapsed_of(result, error))
 
     def _batch(self, cvs: list[int]) -> None:
         named = {cv: self.name_source(cv) for cv in cvs}
@@ -1769,7 +1789,11 @@ class _Collection:
             if isinstance(outcome.error, DecoderNoAckError):
                 self._unacknowledged.add(outcome.spec.cv)
             self._note_bench_fault(outcome)
-            self._record(record_for(outcome, source=named[outcome.spec.cv][1]), outcome.result)
+            self._record(
+                record_for(outcome, source=named[outcome.spec.cv][1]),
+                outcome.result,
+                outcome.error,
+            )
 
         def progress(update: tuple[int, int, CvReadOutcome]) -> None:
             record(update[2])
@@ -1882,7 +1906,7 @@ class _BackupRun:
         *,
         settings: Settings,
         on_start: Callable[[int, ProgMode], None] | None = None,
-        on_cv: Callable[[CvRecord, CvResult | None], None] | None = None,
+        on_cv: Callable[[CvRecord, float | None], None] | None = None,
         on_event: Callable[[str, dict[str, object]], None] | None = None,
         on_notice: Callable[[str, dict[str, object]], None] | None = None,
     ) -> None:
@@ -2021,7 +2045,7 @@ class _BackupRun:
             f"{BACKUP_RETRY_PASSES_OPT.name} 0 turns that off. "
         )
 
-    def _cv_callback(self) -> Callable[[CvRecord, CvResult | None], None] | None:
+    def _cv_callback(self) -> Callable[[CvRecord, float | None], None] | None:
         """The collection's one per-row callback, with the sweep's counter
         folded in behind the format's own: the ndjson `cv` line is written
         first, so a revised estimate that follows the tenth CV appears after
@@ -2031,9 +2055,9 @@ class _BackupRun:
         if reporter is None:
             return inner
 
-        def report(record: CvRecord, result: CvResult | None) -> None:
+        def report(record: CvRecord, elapsed: float | None) -> None:
             if inner is not None:
-                inner(record, result)
+                inner(record, elapsed)
             # A re-read is a second report of a CV already counted: counting
             # it again would run the progress past its own total.
             if record.retry_pass is None:
@@ -2520,7 +2544,7 @@ def _run_ndjson(
             total=total,
         )
 
-    def on_cv(record: CvRecord, result: CvResult | None) -> None:
+    def on_cv(record: CvRecord, elapsed: float | None) -> None:
         fields: dict[str, object] = {
             "cv": record.cv,
             "name": record.name,
@@ -2532,8 +2556,10 @@ def _run_ndjson(
             fields["detail"] = record.detail
         if record.attempts is not None:
             fields["attempts"] = record.attempts
-        if result is not None:
-            fields["elapsed_ms"] = round(result.elapsed * 1000)
+        if elapsed is not None:
+            # On an answered row and, since 2026-12-05, on one that was not
+            # acknowledged when the station layer timed it - see `_elapsed_of`.
+            fields["elapsed_ms"] = round(elapsed * 1000)
         if record.retry_pass is None:
             stream.event("cv", **fields)
             return

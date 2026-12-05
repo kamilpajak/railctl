@@ -311,3 +311,13 @@ def test_the_two_numbers_railctl_shares_with_its_dependencies_still_coincide():
 
     assert USAGE_EXIT_CODE == ClickUsageError.exit_code == 2
     assert INTERRUPTED_EXIT_CODE == TYPER_INTERRUPT_EXIT_CODE == 130
+
+
+def test_an_error_carries_no_elapsed_time_until_someone_times_it():
+    """`elapsed` is an attribute the raiser may set, never part of `details`:
+    nothing about the published envelope depends on it."""
+    from railctl.errors import DecoderNoAckError, RailctlError
+
+    assert RailctlError("x").elapsed is None
+    assert DecoderNoAckError("x", cv=8).elapsed is None
+    assert "elapsed" not in RailctlError("x").details

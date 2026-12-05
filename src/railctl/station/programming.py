@@ -1312,37 +1312,46 @@ class CvProgrammer:
         self._await_session_gap()
         start = self._station.now()
         try:
-            self._station.exchange(telegram, timeout=self._station.timing.li_ack_programming)
-        except UnsupportedCommandError:
-            # `Station.exchange` (facade.py) already turns a `61 82` reply
-            # into this exception rather than returning `Unsupported` - by
-            # the time a reply reaches this method it can never actually
-            # BE `Unsupported`. Re-raised with a CV-specific message; the
-            # general `61 82` -> `UnsupportedCommandError` mapping is
-            # `Station.exchange`'s own docstring, not repeated here.
-            raise UnsupportedCommandError(
-                f"the command station rejected the service-mode read opcode for CV{cv}"
-            ) from None
-        matcher = CvMatcher(
-            encoding,
-            cv,
-            page_index=page_index if encoding is CvEncoding.SERVICE_EXT else None,
-        )
-        outcome = self.await_result(
-            matcher,
-            timeout=self._station.timing.service_result,
-            first_delay=self._station.timing.service_first_poll_delay,
-            interval=self._station.timing.service_poll_interval,
-            exchange_timeout=self._station.timing.li_ack_programming,
-            allow_poll=True,
-            ready_means_done=False,
-            context="service",
-        )
-        result = self._finish_service_read(cv, encoding, page_index, outcome, start)
-        # Reached only when the read produced a value: `_finish_service_read`
-        # raises for every other outcome.
-        self._session_answered = True
-        return result
+            try:
+                self._station.exchange(telegram, timeout=self._station.timing.li_ack_programming)
+            except UnsupportedCommandError:
+                # `Station.exchange` (facade.py) already turns a `61 82` reply
+                # into this exception rather than returning `Unsupported` - by
+                # the time a reply reaches this method it can never actually
+                # BE `Unsupported`. Re-raised with a CV-specific message; the
+                # general `61 82` -> `UnsupportedCommandError` mapping is
+                # `Station.exchange`'s own docstring, not repeated here.
+                raise UnsupportedCommandError(
+                    f"the command station rejected the service-mode read opcode for CV{cv}"
+                ) from None
+            matcher = CvMatcher(
+                encoding,
+                cv,
+                page_index=page_index if encoding is CvEncoding.SERVICE_EXT else None,
+            )
+            outcome = self.await_result(
+                matcher,
+                timeout=self._station.timing.service_result,
+                first_delay=self._station.timing.service_first_poll_delay,
+                interval=self._station.timing.service_poll_interval,
+                exchange_timeout=self._station.timing.li_ack_programming,
+                allow_poll=True,
+                ready_means_done=False,
+                context="service",
+            )
+            result = self._finish_service_read(cv, encoding, page_index, outcome, start)
+            # Reached only when the read produced a value: `_finish_service_read`
+            # raises for every other outcome.
+            self._session_answered = True
+            return result
+        except RailctlError as exc:
+            # The same clock and the same start a value's `CvResult.elapsed`
+            # is measured from, so the time of a read that did not answer
+            # means what the time of one that did means. Set once: an error
+            # that already carries a time was timed nearer to its cause.
+            if exc.elapsed is None:
+                exc.elapsed = self._station.now() - start
+            raise
 
     def _finish_service_read(
         self,
