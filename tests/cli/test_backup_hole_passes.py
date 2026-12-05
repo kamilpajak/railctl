@@ -24,8 +24,13 @@ import json
 import pytest
 from typer.testing import CliRunner
 
-from railctl.backup import read_backup
-from railctl.backup.plan import plan_restore, reason_zimo_only_not_zimo
+from railctl.backup import (
+    CAVEAT_PLANNED_WITHOUT_CV29,
+    CAVEAT_PLANNED_WITHOUT_MANUFACTURER,
+    CAVEAT_ZERO_IS_NOT_PROOF,
+    read_backup,
+)
+from railctl.backup.plan import plan_restore
 from railctl.catalog import catalog_for, curated_cvs, load_catalog, zimo_specific_cvs
 from railctl.cli._meta import BACKUP_RETRY_PASSES_OPT, command_meta
 from railctl.cli.commands.backup import (
@@ -38,6 +43,7 @@ from railctl.cli.commands.backup import (
     SINGLETON_RETRIED_EVENT,
     STOPPED_NOTHING_ANSWERED,
 )
+from railctl.cli.commands.restore import REASON_IDENTITY_UNVERIFIABLE
 from railctl.cli.main import app
 from railctl.errors import (
     NO_ACK_SOURCE_STATION,
@@ -45,6 +51,7 @@ from railctl.errors import (
     DecoderNoAckError,
     DecoderNotRespondingError,
     LinkTimeout,
+    RestoreFileIncompleteError,
     ShortCircuitError,
     StationBusyError,
     UnsupportedCommandError,
@@ -763,6 +770,20 @@ def test_the_selectors_keep_the_smaller_bound(monkeypatch, tmp_path):
 
 
 # -- a leading CV that answers late -------------------------------------------------
+#
+# With `PLAN_SINGLETON_READS` behind them these are the cases the larger bound
+# did not catch. On the decoder this was written for a late CV8 was the normal
+# path at three reads, so what such a run ends as is pinned on every channel.
+
+
+def _late(cv: int, **kwargs) -> HoleStation:
+    """A station whose `cv` stays silent through every leading read and
+    answers on the first extra pass."""
+    return HoleStation(singleton_script={cv: _misses(cv, PLAN_SINGLETON_READS)}, **kwargs)
+
+
+def _caveat_codes(document) -> list[str]:
+    return [caveat.code for caveat in document.caveats]
 
 
 def test_cv8_answering_on_a_pass_is_recorded_and_the_names_are_not_redone(monkeypatch, tmp_path):
@@ -770,11 +791,8 @@ def test_cv8_answering_on_a_pass_is_recorded_and_the_names_are_not_redone(monkey
     the run named its rows for an unknown maker - and a late 145 does not go
     back and rename half a file. The value is recorded and the warning says
     what was decided without it."""
-    fake = backup_tests._install(
-        monkeypatch, HoleStation(singleton_script={8: _misses(8, PLAN_SINGLETON_READS)})
-    )
+    fake = backup_tests._install(monkeypatch, _late(8))
     result, out = _run_json(tmp_path)
-    assert result.exit_code == 0, result.stderr
     assert _pass_batches(fake) == [[8]]
     document = read_backup(out)
     rows = {record.cv: record for record in document.cvs}
@@ -787,7 +805,15 @@ def test_cv8_answering_on_a_pass_is_recorded_and_the_names_are_not_redone(monkey
     assert document.decoder["manufacturer_id"] == backup_tests.ZIMO
     (late,) = _warnings(result, LATE_ANSWER_EVENT)
     assert late["details"] == {
-        "answers": [{"cv": 8, "value": backup_tests.ZIMO, "pass": 1, "decided": "catalog"}]
+        "answers": [
+            {
+                "cv": 8,
+                "value": backup_tests.ZIMO,
+                "pass": 1,
+                "decided": "catalog",
+                "caveat": CAVEAT_PLANNED_WITHOUT_MANUFACTURER,
+            }
+        ]
     }
     assert "back the decoder up again" in late["message"]
     (withheld,) = _warnings(result, "backup.vendor_catalog_withheld")
@@ -805,11 +831,119 @@ def test_cv8_answering_on_a_pass_is_recorded_and_the_names_are_not_redone(monkey
     assert "is recorded" not in singleton["message"]
 
 
+def test_a_late_cv8_does_not_let_the_file_pass_as_a_complete_backup(monkeypatch, tmp_path):
+    """Every row is `ok` and the file is still not a clean one: it was planned
+    and named without the manufacturer. The run ends as any incomplete backup
+    does, with a reason of its own, and the FILE says so by itself."""
+    backup_tests._install(monkeypatch, _late(8))
+    result, out = _run_json(tmp_path)
+    assert result.exit_code == DOMAIN_FAILURE_EXIT_CODE, result.stderr
+    envelope = _envelope(result)
+    assert envelope["ok"] is False
+    summary = envelope["result"]["summary"]
+    assert (summary["no_response"], summary["error"]) == (0, 0)
+    assert summary["ok"] + summary["skipped"] == summary["requested"]
+    assert summary["complete"] is False
+    (incomplete,) = _warnings(result, "backup.incomplete")
+    assert incomplete["details"]["reasons"] == [CAVEAT_PLANNED_WITHOUT_MANUFACTURER]
+    assert incomplete["details"]["no_response"] == []
+    assert "CV8" in incomplete["message"]
+    # No "0 of 80 CVs produced no value": that is not why.
+    assert "produced no value" not in incomplete["message"]
+    # The file alone, months later, with no run beside it.
+    on_disk = json.loads(out.read_text(encoding="utf-8"))
+    assert on_disk["summary"]["complete"] is False
+    (caveat,) = on_disk["caveats"]
+    assert caveat["code"] == CAVEAT_PLANNED_WITHOUT_MANUFACTURER
+    assert "CV8" in caveat["message"]
+    assert "extra pass" in caveat["message"]
+    document = read_backup(out)
+    assert _caveat_codes(document) == [CAVEAT_PLANNED_WITHOUT_MANUFACTURER]
+    assert document.incomplete_reasons == (CAVEAT_PLANNED_WITHOUT_MANUFACTURER,)
+
+
+def test_a_late_cv29_does_not_let_the_file_pass_as_a_complete_backup(monkeypatch, tmp_path):
+    assert SPEED_TABLE_CVS
+    fake = backup_tests._install(monkeypatch, _late(29))
+    result, out = _run_json(tmp_path)
+    assert result.exit_code == DOMAIN_FAILURE_EXIT_CODE, result.stderr
+    assert _pass_batches(fake) == [[29]]
+    document = read_backup(out)
+    rows = {record.cv: record for record in document.cvs}
+    assert rows[29].value == 0
+    assert all(rows[cv].status.value == "ok" for cv in SPEED_TABLE_CVS)
+    assert document.speed_table_included is True
+    assert document.summary["complete"] is False
+    assert _caveat_codes(document) == [CAVEAT_PLANNED_WITHOUT_CV29]
+    (late,) = _warnings(result, LATE_ANSWER_EVENT)
+    assert late["details"] == {
+        "answers": [
+            {
+                "cv": 29,
+                "value": 0,
+                "pass": 1,
+                "decided": "speed_table",
+                "caveat": CAVEAT_PLANNED_WITHOUT_CV29,
+            }
+        ]
+    }
+    assert _warnings(result, "backup.cv29_unknown")
+    (incomplete,) = _warnings(result, "backup.incomplete")
+    assert incomplete["details"]["reasons"] == [CAVEAT_PLANNED_WITHOUT_CV29]
+
+
+def test_a_late_leading_value_beside_a_real_hole_gives_both_reasons(monkeypatch, tmp_path):
+    backup_tests._install(monkeypatch, _late(8, read_errors={A: _no_ack(A)}))
+    result, _ = _run_json(tmp_path)
+    assert result.exit_code == DOMAIN_FAILURE_EXIT_CODE
+    (incomplete,) = _warnings(result, "backup.incomplete")
+    assert incomplete["details"]["reasons"] == ["holes", CAVEAT_PLANNED_WITHOUT_MANUFACTURER]
+    assert incomplete["details"]["no_response"] == [A]
+    assert "produced no value" in incomplete["message"]
+    assert "CV8" in incomplete["message"]
+
+
+def test_an_ordinary_hole_reports_the_one_reason_it_always_had(monkeypatch, tmp_path):
+    backup_tests._install(monkeypatch, HoleStation(read_errors={A: _no_ack(A)}))
+    result, out = _run_json(tmp_path)
+    (incomplete,) = _warnings(result, "backup.incomplete")
+    assert incomplete["details"]["reasons"] == ["holes"]
+    assert "caveats" not in json.loads(out.read_text(encoding="utf-8"))
+
+
+def test_ndjson_ends_a_late_cv8_as_incomplete_with_the_reason(monkeypatch, tmp_path):
+    backup_tests._install(monkeypatch, _late(8))
+    result, _ = _run_ndjson(tmp_path)
+    assert result.exit_code == DOMAIN_FAILURE_EXIT_CODE
+    lines = backup_tests._ndjson_lines(result.stdout)
+    summary = lines[-1]
+    assert summary["type"] == "summary"
+    assert summary["no_response"] == 0
+    assert summary["complete"] is False
+    assert summary["exit_code"] == DOMAIN_FAILURE_EXIT_CODE
+    envelope = backup_tests._stderr_envelope(result)
+    assert envelope["code"] == "backup_incomplete"
+    assert envelope["details"]["reasons"] == [CAVEAT_PLANNED_WITHOUT_MANUFACTURER]
+
+
+def test_the_human_summary_of_a_late_cv8_says_why_it_is_not_complete(monkeypatch, tmp_path):
+    backup_tests._install(monkeypatch, _late(8))
+    out = tmp_path / "backup.json"
+    result = runner.invoke(app, ["backup", "--address", "3", "--out", str(out)])
+    assert result.exit_code == DOMAIN_FAILURE_EXIT_CODE
+    assert "complete: no" in result.stdout
+    (why,) = [line for line in result.stdout.splitlines() if line.startswith("not complete: ")]
+    assert "CV8" in why
+
+
 def test_cv8_still_silent_after_the_passes_reads_as_it_did_before(monkeypatch, tmp_path):
     backup_tests._install(monkeypatch, HoleStation(read_errors={8: _no_ack(8)}))
     result, out = _run_json(tmp_path)
     assert result.exit_code == DOMAIN_FAILURE_EXIT_CODE
-    assert "manufacturer_id" not in read_backup(out).decoder
+    document = read_backup(out)
+    assert "manufacturer_id" not in document.decoder
+    # A hole is a hole: the row says it, and no caveat is needed to.
+    assert document.caveats == ()
     (withheld,) = _warnings(result, "backup.vendor_catalog_withheld")
     assert "late_manufacturer_id" not in withheld["details"]
     assert "CV8 did not answer" in withheld["message"]
@@ -820,33 +954,27 @@ def test_cv8_still_silent_after_the_passes_reads_as_it_did_before(monkeypatch, t
     ]
 
 
-def test_cv29_answering_on_a_pass_leaves_the_speed_table_rows_in_the_file(monkeypatch, tmp_path):
-    assert SPEED_TABLE_CVS
-    fake = backup_tests._install(
-        monkeypatch, HoleStation(singleton_script={29: _misses(29, PLAN_SINGLETON_READS)})
-    )
-    result, out = _run_json(tmp_path)
+def test_a_sweeps_late_cv29_decided_nothing_and_stays_complete(monkeypatch, tmp_path):
+    """A sweep reads its whole range whatever CV29 says: nothing was planned
+    without it, so there is nothing to caveat."""
+    backup_tests._install(monkeypatch, _late(29))
+    result, out = _run_json(tmp_path, "--all", "--yes")
     assert result.exit_code == 0, result.stderr
-    assert _pass_batches(fake) == [[29]]
-    document = read_backup(out)
-    rows = {record.cv: record for record in document.cvs}
-    assert rows[29].value == 0
-    assert all(rows[cv].status.value == "ok" for cv in SPEED_TABLE_CVS)
-    assert document.speed_table_included is True
-    (late,) = _warnings(result, LATE_ANSWER_EVENT)
-    assert late["details"] == {
-        "answers": [{"cv": 29, "value": 0, "pass": 1, "decided": "speed_table"}]
-    }
-    assert _warnings(result, "backup.cv29_unknown")
-
-
-def test_a_sweeps_late_cv29_decided_nothing_and_gets_no_such_warning(monkeypatch, tmp_path):
-    backup_tests._install(
-        monkeypatch, HoleStation(singleton_script={29: _misses(29, PLAN_SINGLETON_READS)})
-    )
-    result, _ = _run_json(tmp_path, "--all", "--yes")
     assert _rows(result)[29]["status"] == "ok"
     assert _warnings(result, LATE_ANSWER_EVENT) == []
+    document = read_backup(out)
+    assert document.summary["complete"] is True
+    assert _caveat_codes(document) == [CAVEAT_ZERO_IS_NOT_PROOF]
+
+
+def test_a_sweeps_late_cv8_named_its_rows_without_it_and_is_not_complete(monkeypatch, tmp_path):
+    backup_tests._install(monkeypatch, _late(8))
+    result, out = _run_json(tmp_path, "--all", "--yes")
+    assert result.exit_code == DOMAIN_FAILURE_EXIT_CODE
+    assert _caveat_codes(read_backup(out)) == [
+        CAVEAT_ZERO_IS_NOT_PROOF,
+        CAVEAT_PLANNED_WITHOUT_MANUFACTURER,
+    ]
 
 
 # -- review: wiring -------------------------------------------------------------------
@@ -1082,21 +1210,59 @@ def test_one_answer_is_enough_for_the_passes_to_run(monkeypatch, tmp_path):
 
 
 # -- review: what restore does with a late CV8 ------------------------------------------------
+#
+# `restore` is run here for real, on the file the backup just wrote: what the
+# backup's warnings say restore does is a claim about another command, and the
+# only honest way to pin it is to ask that command.
 
 
-def test_a_file_with_a_late_zimo_cv8_is_restorable_and_its_sweep_label_holds_nothing_back(
+class GateStation(backup_tests.FakeBackupStation):
+    """The backup fake, answering `restore`'s identity reads as well. It has no
+    write method at all, so a restore that got as far as a write would fail
+    loudly rather than pass."""
+
+    def cv_read(self, cv, *, address=None, mode=ProgMode.SERVICE, page=None, page_selected=False):
+        return super().cv_read(cv, address=address, mode=mode, page=page)
+
+
+def _restore(path, *flags: str):
+    return runner.invoke(app, ["restore", str(path), "--format", "json", "--yes", *flags])
+
+
+_RESTORE_INCOMPLETE_EXIT = exit_code_for(
+    RestoreFileIncompleteError.__new__(RestoreFileIncompleteError)
+)
+
+
+def test_restore_refuses_a_file_with_a_late_zimo_cv8_until_it_is_told_to_take_it(
     monkeypatch, tmp_path
 ):
-    """The decision, pinned: the decoder block follows the rows, so restore's
-    identity gate has what it needs - and restore then goes by the decoder's
-    live CV8 and the CV number, never by a row's `source`. The rows this run
-    recorded unnamed are planned for writing WITHOUT --include-sweep, and the
-    warnings say exactly that instead of promising the opposite."""
-    backup_tests._install(
-        monkeypatch, HoleStation(singleton_script={8: _misses(8, PLAN_SINGLETON_READS)})
-    )
+    """The decision, pinned: the file is incomplete, so `restore` refuses it
+    like any other incomplete file - before a port is opened - and names why."""
+    backup_tests._install(monkeypatch, _late(8))
+    _, out = _run_json(tmp_path)
+    backup_tests._boom_open(monkeypatch)
+    refused = _restore(out)
+    assert refused.exit_code == _RESTORE_INCOMPLETE_EXIT
+    report = backup_tests._stderr_envelope(refused)
+    assert report["code"] == "restore_file_incomplete"
+    assert report["details"]["reasons"] == [CAVEAT_PLANNED_WITHOUT_MANUFACTURER]
+    assert (report["details"]["no_response"], report["details"]["error"]) == (0, 0)
+    assert "CV8" in report["message"]
+    # Not "0 CV(s) did not answer and 0 failed" as the whole story.
+    assert "planned" in report["message"]
+
+
+def test_a_file_with_a_late_zimo_cv8_has_its_unnamed_rows_written_once_it_is_allowed(
+    monkeypatch, tmp_path
+):
+    """With `--allow-incomplete` the gate has what it needs (the decoder block
+    follows the rows) and restore then goes by the decoder's live CV8 and the
+    CV number, never by a row's `source`: the rows this run recorded unnamed
+    are planned for writing WITHOUT --include-sweep. The warnings say exactly
+    that instead of promising the opposite."""
+    backup_tests._install(monkeypatch, _late(8))
     result, out = _run_json(tmp_path)
-    assert result.exit_code == 0, result.stderr
     document = read_backup(out)
     # Everything restore's gate compares is in the block.
     assert document.decoder["manufacturer_id"] == backup_tests.ZIMO
@@ -1120,40 +1286,127 @@ def test_a_file_with_a_late_zimo_cv8_is_restorable_and_its_sweep_label_holds_not
     written = {row.num for row in plan if row.action == "write"}
     assert written & unnamed
     (withheld,) = _warnings(result, "backup.vendor_catalog_withheld")
+    (late,) = _warnings(result, LATE_ANSWER_EVENT)
+    for warning in (withheld, late):
+        assert "--allow-incomplete" in warning["message"]
+        assert "live CV8" in warning["message"]
+        assert "restore accepts this file" not in warning["message"]
     assert "does not hold them back" in withheld["message"]
     assert "without --include-sweep" in withheld["message"]
-    (late,) = _warnings(result, LATE_ANSWER_EVENT)
-    assert "restore accepts this file" in late["message"]
-    assert "live CV8" in late["message"]
 
 
-def test_a_file_with_a_late_cv8_of_another_make_has_its_zimo_rows_skipped_by_restore(
+def test_restore_refuses_a_file_with_a_late_cv8_of_another_make_whatever_the_flags(
     monkeypatch, tmp_path
 ):
-    """The decoder this change was made for. CV8 = 162 arrives late, the ZIMO
-    CVs were read unnamed, and restore - gated on that CV8 - leaves them alone."""
+    """The decoder this change was made for: CV8 = 162 arrives late. Restore
+    does not "accept this file", as the backup's warnings used to say - it
+    refuses it twice over: as incomplete, and then, once that is waived,
+    because it restores onto no decoder that is not a ZIMO."""
     other = 162
-    backup_tests._install(
-        monkeypatch,
-        HoleStation(read_values={8: other}, singleton_script={8: _misses(8, PLAN_SINGLETON_READS)}),
-    )
+    backup_tests._install(monkeypatch, _late(8, read_values={8: other}))
     result, out = _run_json(tmp_path)
-    assert result.exit_code == 0, result.stderr
+    assert result.exit_code == DOMAIN_FAILURE_EXIT_CODE
     document = read_backup(out)
     assert document.decoder["manufacturer_id"] == other
     assert "decoder_type" not in document.decoder
     assert "serial_bytes" not in document.decoder
-    zimo_only = zimo_specific_cvs(CATALOG)
-    assert [record for record in document.cvs if record.cv in zimo_only]
-    plan = plan_restore(
-        document.cvs,
-        {},
-        catalog_for(CATALOG, other),
-        backup_tests.SERVICE_CAPS,
-        with_address=False,
-        merge_cv29=False,
-        include_sweep=False,
-        zimo_only=zimo_only,
-        zimo_only_reason=reason_zimo_only_not_zimo(other),
+
+    (withheld,) = _warnings(result, "backup.vendor_catalog_withheld")
+    (late,) = _warnings(result, LATE_ANSWER_EVENT)
+    for warning in (withheld, late):
+        assert "restore accepts this file" not in warning["message"]
+        assert "restore refuses this file" in warning["message"]
+        assert "not a ZIMO" in warning["message"]
+
+    backup_tests._boom_open(monkeypatch)
+    first = backup_tests._stderr_envelope(_restore(out))
+    assert first["code"] == "restore_file_incomplete"
+    assert first["details"]["reasons"] == [CAVEAT_PLANNED_WITHOUT_MANUFACTURER]
+
+    gate = backup_tests._install(monkeypatch, GateStation(read_values={8: other}))
+    for flags in (("--allow-incomplete",), ("--allow-incomplete", "--include-sweep", "--dry-run")):
+        refused = _restore(out, *flags)
+        report = backup_tests._stderr_envelope(refused)
+        assert report["code"] == "decoder_identity_mismatch", report
+        assert report["details"]["reason"] == REASON_IDENTITY_UNVERIFIABLE
+        assert report["details"]["manufacturer_id"] == other
+    # The gate read CV8 and nothing else was asked of the decoder.
+    assert {call["cv"] for call in gate.singleton_calls} == {8}
+    assert gate.batch_calls == []
+
+
+# -- review: what restore does with a late CV29 -----------------------------------------------
+
+
+def test_restore_refuses_a_file_with_a_late_cv29_and_says_what_it_holds(monkeypatch, tmp_path):
+    backup_tests._install(monkeypatch, _late(29))
+    _, out = _run_json(tmp_path)
+    backup_tests._boom_open(monkeypatch)
+    refused = _restore(out)
+    assert refused.exit_code == _RESTORE_INCOMPLETE_EXIT
+    report = backup_tests._stderr_envelope(refused)
+    assert report["code"] == "restore_file_incomplete"
+    assert report["details"]["reasons"] == [CAVEAT_PLANNED_WITHOUT_CV29]
+    assert "CV29" in report["message"]
+    assert "speed-table" in report["message"]
+
+
+def test_a_late_cv29_file_restores_the_speed_table_rows_it_holds_and_nothing_else_extra(
+    monkeypatch, tmp_path
+):
+    """The decision, pinned so it is not an accident: `restore` plans from the
+    ROWS. A file planned without CV29 holds the speed-table CVs, every one of
+    them read from this decoder, and once the operator allows the file they
+    are written back like any other row - whatever the file's own CV29 says
+    about the table being selected. `speed_table_included` records that the
+    rows are there; it switches nothing. Compared with a file of the same
+    decoder taken on time, the plan differs by exactly those CVs."""
+    assert SPEED_TABLE_CVS
+
+    def writes(document) -> set[int]:
+        plan = plan_restore(
+            document.cvs,
+            {},
+            catalog_for(CATALOG, backup_tests.ZIMO),
+            backup_tests.SERVICE_CAPS,
+            with_address=False,
+            merge_cv29=False,
+            include_sweep=False,
+        )
+        return {row.num for row in plan if row.action == "write"}
+
+    backup_tests._install(monkeypatch, HoleStation())
+    _, on_time_path = _run_json(tmp_path)
+    on_time = read_backup(on_time_path)
+    assert on_time.speed_table_included is False
+
+    late_dir = tmp_path / "late"
+    late_dir.mkdir()
+    backup_tests._install(monkeypatch, _late(29))
+    _, late_path = _run_json(late_dir)
+    late = read_backup(late_path)
+    assert late.speed_table_included is True
+    # The file's own CV29 says the table is off, and the rows are written anyway.
+    assert {record.cv: record for record in late.cvs}[29].value == 0
+    assert writes(late) - writes(on_time) == set(SPEED_TABLE_CVS)
+    assert writes(on_time) <= writes(late)
+
+
+def test_restore_says_so_when_it_is_allowed_a_file_planned_without_cv29(monkeypatch, tmp_path):
+    """Run for real, as a dry run: the warning that rides with
+    `--allow-incomplete` names the reason and the rows it brings."""
+    # CV144 = 0: on the fake's decoder type it is ZIMO's programming lock.
+    backup_tests._install(monkeypatch, _late(29, read_values={144: 0}))
+    _, out = _run_json(tmp_path)
+    # The decoder now holds other values there, so the rows are writes.
+    backup_tests._install(
+        monkeypatch, GateStation(read_values={144: 0, **dict.fromkeys(SPEED_TABLE_CVS, 7)})
     )
-    assert not [row.num for row in plan if row.num in zimo_only and row.action == "write"]
+    result = _restore(out, "--allow-incomplete", "--dry-run")
+    assert result.exit_code == 0, result.stderr
+    envelope = json.loads(result.stdout)
+    (warning,) = [w for w in envelope["warnings"] if w["name"] == "restore.file_incomplete"]
+    assert warning["details"]["reasons"] == [CAVEAT_PLANNED_WITHOUT_CV29]
+    assert "CV29" in warning["message"]
+    planned = {row["cv"] for row in envelope["result"]["cvs"] if row["action"] == "write"}
+    assert set(SPEED_TABLE_CVS) <= planned

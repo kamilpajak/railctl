@@ -1024,7 +1024,7 @@ def test_allow_incomplete_runs_and_says_so(monkeypatch, tmp_path):
     warning = next(
         w for w in json.loads(result.stdout)["warnings"] if w["name"] == WARNING_FILE_INCOMPLETE
     )
-    assert warning["details"] == {"no_response": 1, "error": 0}
+    assert warning["details"] == {"no_response": 1, "error": 0, "reasons": ["holes"]}
 
 
 # -- confirmation --------------------------------------------------------------

@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from railctl.backup import (
+    PLANNING_CAVEAT_CODES,
     SWEEP_CAVEATS,
     Caveat,
     CvRecord,
@@ -621,3 +622,59 @@ def test_a_page_known_that_is_not_a_boolean_is_rejected(tmp_path):
 
     with pytest.raises(BackupFileError, match="page_known must be a boolean"):
         read_backup(_write_mutated(tmp_path, spoil))
+
+
+# -- a planning caveat makes a file incomplete ---------------------------------
+
+
+def _all_ok_rows() -> tuple[CvRecord, ...]:
+    return (CvRecord(cv=1, name="primary_address", status=ReadStatus.OK, value=3),)
+
+
+@pytest.mark.parametrize("code", sorted(PLANNING_CAVEAT_CODES))
+def test_a_planning_caveat_makes_a_document_incomplete_whatever_its_rows_say(tmp_path, code):
+    clean = make_document(cvs=_all_ok_rows())
+    assert clean.summary["complete"] is True
+    assert clean.incomplete_reasons == ()
+    late = make_document(cvs=_all_ok_rows(), caveats=(Caveat(code=code, message="why"),))
+    assert late.summary["complete"] is False
+    assert late.incomplete_reasons == (code,)
+    target = tmp_path / "late.json"
+    write_backup_to(late, target)
+    assert json.loads(target.read_text(encoding="utf-8"))["summary"]["complete"] is False
+    assert read_backup(target) == late
+
+
+def test_the_two_planning_caveats_are_the_published_codes():
+    assert PLANNING_CAVEAT_CODES == {"planned_without_manufacturer", "planned_without_cv29"}
+
+
+def test_a_caveat_about_what_rows_can_prove_does_not_make_a_document_incomplete():
+    swept = make_document(cvs=_all_ok_rows(), set_name="all", caveats=SWEEP_CAVEATS)
+    assert swept.summary["complete"] is True
+    assert swept.incomplete_reasons == ()
+
+
+def test_incomplete_reasons_names_every_reason_in_a_fixed_order():
+    code = sorted(PLANNING_CAVEAT_CODES)[0]
+    assert make_document().incomplete_reasons == ("holes",)
+    assert make_document(interrupted=True).incomplete_reasons == ("holes", "interrupted")
+    everything = make_document(interrupted=True, caveats=(Caveat(code=code, message="why"),))
+    assert everything.incomplete_reasons == ("holes", "interrupted", code)
+    assert make_document(cvs=_all_ok_rows(), interrupted=True).incomplete_reasons == (
+        "interrupted",
+    )
+
+
+def test_a_file_that_claims_complete_beside_a_planning_caveat_is_rejected(tmp_path):
+    """The stored summary is compared with the recomputed one, and the caveat
+    is part of what is recomputed: a file cannot carry the reason it is not
+    complete and the word `true` side by side."""
+    target = tmp_path / "edited.json"
+    write_backup_to(make_document(cvs=_all_ok_rows()), target)
+    parsed = json.loads(target.read_text(encoding="utf-8"))
+    assert parsed["summary"]["complete"] is True
+    parsed["caveats"] = [{"code": sorted(PLANNING_CAVEAT_CODES)[0], "message": "why"}]
+    target.write_text(json.dumps(parsed), encoding="utf-8")
+    with pytest.raises(BackupFileError, match="complete"):
+        read_backup(target)

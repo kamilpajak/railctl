@@ -109,6 +109,7 @@ from railctl.backup import (
     read_backup,
 )
 from railctl.backup.plan import STAGES, reason_zimo_only_not_zimo
+from railctl.backup.types import PLANNING_GAP_SUMMARIES
 from railctl.catalog import (
     ZIMO_MANUFACTURER_ID,
     catalog_for,
@@ -373,14 +374,22 @@ def plan_invocation(invocation: _Invocation) -> _Plan:
     document = read_backup(path)
     if not document.summary["complete"] and not invocation.allow_incomplete:
         summary = document.summary
+        # A file can be incomplete with every row `ok`: its set was planned
+        # without CV8 or CV29, which answered only on an extra pass of the
+        # backup. "0 CV(s) did not answer and 0 failed" is then true and
+        # explains nothing, so each such reason is said in its own words.
+        planned_without = "; ".join(PLANNING_GAP_SUMMARIES[code] for code in document.planning_gaps)
         raise RestoreFileIncompleteError(
             f"{path} is an incomplete backup: {summary['no_response']} CV(s) did not answer "
-            f"and {summary['error']} failed, out of {summary['requested']}. Those rows carry "
-            f"no value and are never written either way - pass --allow-incomplete to restore "
-            f"the {summary['ok']} that do",
-            hint="or back the decoder up again and restore from a file with no holes",
+            f"and {summary['error']} failed, out of {summary['requested']}"
+            + (f"; and {planned_without}" if planned_without else "")
+            + ". Rows without a value are never written either way - pass --allow-incomplete "
+            f"to restore the {summary['ok']} that carry one",
+            hint="or back the decoder up again and restore from a complete file",
             details={
                 "path": str(path),
+                # WHY, as stable tokens - the same tuple the backup published.
+                "reasons": list(document.incomplete_reasons),
                 **{key: summary[key] for key in ("requested", "ok", "no_response", "error")},
             },
         )
@@ -1147,13 +1156,24 @@ def attach_warnings(outcome: CommandResult, state: _RestoreRun) -> None:
             serial=list(identity.serial or ()),
         )
     if state.plan.invocation.allow_incomplete:
-        summary = state.plan.document.summary
+        document = state.plan.document
+        summary = document.summary
+        planned_without = "".join(
+            f"; {PLANNING_GAP_SUMMARIES[code]}" for code in document.planning_gaps
+        )
         outcome.warn(
             WARNING_FILE_INCOMPLETE,
             f"--allow-incomplete: {summary['no_response']} CV(s) in this file did not answer "
-            f"and {summary['error']} failed when it was taken, and carry no value to write",
+            f"and {summary['error']} failed when it was taken, and carry no value to write"
+            + (
+                f"{planned_without} - every row it does hold was read from the decoder and "
+                f"is planned like any other row"
+                if planned_without
+                else ""
+            ),
             no_response=summary["no_response"],
             error=summary["error"],
+            reasons=list(document.incomplete_reasons),
         )
 
 

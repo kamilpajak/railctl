@@ -80,10 +80,13 @@ import typer
 from railctl import __version__
 from railctl.backup import (
     BACKUP_SCHEMA,
+    CAVEAT_PLANNED_WITHOUT_CV29,
+    CAVEAT_PLANNED_WITHOUT_MANUFACTURER,
     NOT_ATTEMPTED_DETAIL,
     STDOUT_TARGET,
     SWEEP_CAVEATS,
     BackupDocument,
+    Caveat,
     CvRecord,
     ReadStatus,
     backup_path,
@@ -91,6 +94,7 @@ from railctl.backup import (
     write_backup,
     write_backup_to,
 )
+from railctl.backup.types import PLANNING_GAP_SUMMARIES
 from railctl.catalog import (
     CATALOG_SCHEMA,
     MANUFACTURER_CV,
@@ -948,6 +952,11 @@ class _Collection:
         #: refused, failed or skipped. Kept as its own set because the row
         #: holds the station's text, not the class of what it raised.
         self._unacknowledged: set[int] = set()
+        #: One caveat per leading value that answered only on an extra pass,
+        #: after the set was planned without it. They go into the document,
+        #: and a document that carries one is not complete - see
+        #: `_note_late_answers`.
+        self.planning_caveats: list[Caveat] = []
         #: Told about each notice as it is decided - the ndjson `event` line.
         self._on_notice = on_notice
         #: Every notice so far, in order, for the envelope a buffered run
@@ -1245,7 +1254,7 @@ class _Collection:
         return attempts
 
     def _note_late_answers(self, filled: list[_Fill]) -> None:
-        """Say what a late CV29 or CV8 did NOT change.
+        """Say what a late CV29 or CV8 did NOT change, and mark the file for it.
 
         The choice was between applying a late answer and recording it, and it
         is recorded. Applying it means re-planning a backup that has already
@@ -1257,20 +1266,25 @@ class _Collection:
         warning names each one - the remedy, a second backup, is cheap and
         yields a file planned WITH the value.
 
+        Recorded is not the same as clean. Each late answer adds a planning
+        caveat to the document (`planning_caveats`), and a document carrying
+        one is not complete: the run ends `backup_incomplete` with the
+        caveat's code under `details.reasons`, and the file says so by itself.
+        Without that, a file planned without its manufacturer left the command
+        as `complete: true`, exit 0 - and on the decoder this exists for, CV8
+        was late in the one run that got it at all, so that was the normal
+        ending. It is the same rule that keeps a late CV31/CV32 from
+        completing a file, reached through the caveat because here every row
+        IS `ok`.
+
         One thing does follow the row, because it is a statement of what was
         read and not a plan: the `decoder` block is built from the rows when
         the document is assembled, so a late CV8 is in it. That makes
         `catalog.family: "unknown"` beside a `decoder.manufacturer_id` a
-        DEFINED combination - "CV8 answered after the rows were named" - and
-        it has one consequence the warning must state rather than leave to be
-        found: `restore` passes its identity gate on such a file, and it then
-        decides what to write from the decoder's LIVE CV8 and the CV number,
-        never from the `source` label a row carries. On a ZIMO the rows this
-        run recorded unnamed are therefore written back as ZIMO's CVs without
-        `--include-sweep`. Nothing guessed is written - every value was read
-        from this decoder, and the gate has matched its make, type and serial
-        - but the label does not hold them back, and saying it did would be
-        the lie.
+        DEFINED combination - "CV8 answered after the rows were named". What
+        `restore` then does with the file is said by
+        `late_manufacturer_restore_note`, one case per make, and pinned by
+        running `restore` on such a file.
         """
         answers: list[dict[str, object]] = []
         parts: list[str] = []
@@ -1280,27 +1294,62 @@ class _Collection:
             if decided is None:
                 continue
             value = self.records[cv].value
+            if value is None:  # a fill is an `ok` row; this narrows the type
+                continue
             if cv == MANUFACTURER_CV:
+                code = CAVEAT_PLANNED_WITHOUT_MANUFACTURER
                 parts.append(
                     f"CV{cv} = {value} answered on pass {fill.number}, after the rows had "
                     f"been named for a decoder of unknown make: the names and sources stay "
                     f'as they are and catalog.family stays "unknown", while the decoder '
-                    f"block, which is built from the rows, does carry the value - so restore "
-                    f"accepts this file, and it goes by the decoder's live CV8, not by a "
-                    f"row's source label"
+                    f"block, which is built from the rows, does carry the value. The file "
+                    f"is marked incomplete for it (caveat {code}): "
+                    f"{late_manufacturer_restore_note(value)}"
+                )
+                message = (
+                    f"CV{cv} (manufacturer) was not acknowledged in its leading reads and "
+                    f"answered only on extra pass {fill.number} (it reads {value}), after "
+                    f"this file's set had been planned and its rows named for a decoder of "
+                    f"unknown make: the ZIMO-specific CVs are in the file unnamed (source "
+                    f'sweep), catalog.family is "unknown", and the decoder block carries '
+                    f"the late value. Every row may be ok and this is still not the file a "
+                    f"backup planned with CV{cv} would have written, so it is not "
+                    f"complete; back the decoder up again"
                 )
             elif self._sweep_to is None:
+                code = CAVEAT_PLANNED_WITHOUT_CV29
                 parts.append(
                     f"CV{cv} = {value} answered on pass {fill.number}, after the "
                     f"speed-table CVs had been read without it: they stay in the file and "
                     f"speed_table_included stays true, and CV{cv} now says whether the "
-                    f"decoder has the table selected"
+                    f"decoder has the table selected. The file is marked incomplete for it "
+                    f"(caveat {code}): restore refuses it unless --allow-incomplete is "
+                    f"given, and then writes the speed-table rows back like any other row"
+                )
+                message = (
+                    f"CV{cv} was not acknowledged in its leading reads and answered only "
+                    f"on extra pass {fill.number} (it reads {value}), after this file's "
+                    f"set had been planned without it: the speed-table CVs were read "
+                    f"whether or not CV{cv} selects the table, and speed_table_included "
+                    f"says they are in the file, not that the decoder uses them. This is "
+                    f"not the file a backup planned with CV{cv} would have written, so it "
+                    f"is not complete; back the decoder up again"
                 )
             else:
                 # A sweep reads its whole range whatever CV29 says: nothing
-                # hung on it, so there is no decision to report.
+                # hung on it, so there is no decision to report and nothing
+                # was planned without it.
                 continue
-            answers.append({"cv": cv, "value": value, "pass": fill.number, "decided": decided})
+            self.planning_caveats.append(Caveat(code=code, message=message))
+            answers.append(
+                {
+                    "cv": cv,
+                    "value": value,
+                    "pass": fill.number,
+                    "decided": decided,
+                    "caveat": code,
+                }
+            )
         if not answers:
             return
         self._notice(
@@ -1544,9 +1593,9 @@ class _Collection:
         `restore` never reads a row's `source`. It is the `decoder` block,
         which carries no `manufacturer_id` when CV8 never answered, so
         restore's identity gate refuses the whole file. When CV8 answers on a
-        later pass (`late_manufacturer_id`) the block does carry it, the gate
-        passes, and restore decides per CV from the decoder's live CV8 - see
-        `_note_late_answers`, where that is said to the operator.
+        later pass (`late_manufacturer_id`) the block does carry it, and what
+        holds the file back then is that it is marked incomplete - see
+        `_note_late_answers` and `late_manufacturer_restore_note`.
         """
         self.manufacturer_id = outcome.value
         zimo = is_zimo(self.manufacturer_id)
@@ -1798,7 +1847,14 @@ def _document(
         # key that came and went with the values would leave a consumer
         # unable to tell a sweep without zeroes from a file written before
         # the key existed.
-        caveats=SWEEP_CAVEATS if set_name == SWEEP_SET_NAME else (),
+        #
+        # The planning caveats are the other kind: one per leading value that
+        # answered only on an extra pass, and they make the document
+        # incomplete (`BackupDocument.summary`).
+        caveats=(
+            *(SWEEP_CAVEATS if set_name == SWEEP_SET_NAME else ()),
+            *collection.planning_caveats,
+        ),
         # `page` above falls back to the placeholder pair; this is what says so.
         page_known=collection.page is not None,
     )
@@ -2037,6 +2093,9 @@ def build_backup(document: BackupDocument, *, path: Path | None, text: str) -> C
         result.say(_row_line(record))
     completeness = "yes" if summary["complete"] else "no"
     result.say(f"{summary['ok']} of {summary['requested']} CVs read; complete: {completeness}")
+    # A file with every row `ok` and `complete: no` owes the reader the reason.
+    for code in document.planning_gaps:
+        result.say(f"not complete: {PLANNING_GAP_SUMMARIES[code]}")
     if document.set_name == SWEEP_SET_NAME:
         result.say(_SWEEP_EXIT_NOTE)
     result.say(f"written to {path}")
@@ -2067,11 +2126,19 @@ def incomplete_report(
     listed = ", ".join(f"CV{r.cv} ({r.status.value})" for r in non_ok[:INCOMPLETE_LIST_MAX])
     if len(non_ok) > INCOMPLETE_LIST_MAX:
         listed += f", and {len(non_ok) - INCOMPLETE_LIST_MAX} more"
-    message = (
-        f"backup incomplete: {len(non_ok)} of {summary['requested']} CVs produced no "
-        f"value - {listed}"
-    )
+    # One clause per reason. A file can be incomplete with no hole in it at
+    # all - planned without CV8 or CV29 - and "0 of 80 CVs produced no value"
+    # would then be the whole message and explain nothing.
+    clauses: list[str] = []
+    if non_ok:
+        clauses.append(f"{len(non_ok)} of {summary['requested']} CVs produced no value - {listed}")
+    clauses.extend(PLANNING_GAP_SUMMARIES[code] for code in document.planning_gaps)
+    message = "backup incomplete: " + "; ".join(clauses)
     details: dict[str, object] = {
+        # WHY, as stable tokens: "holes", and the code of each planning caveat
+        # (`planned_without_manufacturer`, `planned_without_cv29`). The same
+        # tuple `restore` publishes when it refuses the file.
+        "reasons": list(document.incomplete_reasons),
         "path": None if path is None else str(path),
         "no_response": [r.cv for r in non_ok if r.status is ReadStatus.NO_RESPONSE],
         "error": [r.cv for r in non_ok if r.status is ReadStatus.ERROR],
@@ -2116,13 +2183,50 @@ def _mismatch_details(collection: _Collection) -> dict[str, object]:
 _VENDOR_WITHHELD_EVENT: Final[str] = "backup.vendor_catalog_withheld"
 
 
+def late_manufacturer_restore_note(manufacturer_id: int) -> str:
+    """What `restore` does with a file whose CV8 answered only on an extra pass.
+
+    Two cases, each said as `restore` behaves and not as one might expect it
+    to - `tests/cli/test_backup_hole_passes.py` runs `restore` on both files:
+
+    - ZIMO: the file is incomplete, so `restore` refuses it
+      (`restore_file_incomplete`) unless `--allow-incomplete` is given. With
+      it, the identity gate has the decoder block it needs and the plan goes
+      by the decoder's LIVE CV8 and the CV number, never by the `source` label
+      a row carries: the rows this run recorded unnamed are written back as
+      ZIMO's CVs without `--include-sweep`. Every value was read from this
+      decoder; the label simply does not hold them back.
+    - any other make: `restore` refuses the file whatever the flags. Past the
+      incomplete check it refuses every decoder that is not a ZIMO
+      (`decoder_identity_mismatch`, reason `identity_unverifiable`), because
+      CV8 tells a make apart and not a decoder.
+    """
+    if is_zimo(manufacturer_id):
+        return (
+            "restore refuses this file as incomplete unless --allow-incomplete is given; "
+            "with it, restore goes by the decoder's live CV8, not by a row's source label, "
+            "so on this ZIMO the rows recorded unnamed are written back as ZIMO's CVs "
+            "without --include-sweep"
+        )
+    return (
+        f"restore refuses this file - as incomplete, and with --allow-incomplete as well, "
+        f"because CV8 = {manufacturer_id} is not a ZIMO ({ZIMO_MANUFACTURER_ID}) and "
+        f"restore runs on no decoder it can tell apart by make alone"
+    )
+
+
 def zimo_withheld_report(collection: _Collection) -> tuple[str, dict[str, object]] | None:
     """The warning for a run whose decoder is not known to be a ZIMO, or `None`.
 
-    Its two shapes say which of the two it was, because they are different
-    facts with different remedies: a decoder of another make was MEASURED,
-    and its backup is complete with the NMRA CVs; an unknown one was not, and
-    a rerun that gets CV8 to answer is the fix.
+    Its shapes say which case it was, because they are different facts with
+    different remedies: a decoder of another make was MEASURED, and its backup
+    is complete with the NMRA CVs; an unknown one was not, and a rerun that
+    gets CV8 to answer is the fix; and one whose CV8 answered only on an extra
+    pass was named as unknown and is marked incomplete for it. What `restore`
+    does with that last file is `late_manufacturer_restore_note`'s to say -
+    this text used to say "restore accepts this file" for every late CV8,
+    which was false for any make but ZIMO and is false for ZIMO too now that
+    the file is incomplete.
     """
     withheld = collection.withheld()
     if not withheld:
@@ -2144,14 +2248,22 @@ def zimo_withheld_report(collection: _Collection) -> tuple[str, dict[str, object
         # CV8 DID answer, on an extra pass, after the rows were named. Saying
         # "CV8 did not answer" here would contradict the row beside it.
         details["late_manufacturer_id"] = late
+        if is_zimo(late):
+            label = "That label does not hold them back: "
+        else:
+            # Read at all only because the make was unknown when the set was
+            # planned: a curated backup that has CV8 in time leaves them out.
+            label = (
+                "A backup that reads CV8 in time does not read them at all on this make. "
+                "The label is not what holds them back: "
+            )
         return (
             f"CV8 answered only on a later pass over the unacknowledged CVs (it reads "
             f"{late}), after this run had named its rows for a decoder of unknown make. "
             f"ZIMO's catalog names were not applied and are not applied now: {listed} are "
-            f"recorded unnamed (source sweep). That label does not hold them back: the "
-            f"decoder block carries the late CV8, so restore accepts this file and decides "
-            f"each CV from the decoder's live CV8 - on a ZIMO it writes these as ZIMO's CVs "
-            f"without --include-sweep. Back it up again for a file named for this decoder",
+            f"recorded unnamed (source sweep). {label}"
+            f"{late_manufacturer_restore_note(late)}. Back it up again for a file planned "
+            f"and named for this decoder",
             details,
         )
     if manufacturer is None:
