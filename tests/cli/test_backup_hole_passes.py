@@ -2,8 +2,8 @@
 
 Measured on one PIKO decoder on this station (docs/probe-results.md,
 "A backup with extra passes read all 80"): two backups of its 80 curated CVs
-left 13 and 14 unacknowledged,
-about one first read in six, and five CVs were holes in both. The one run made
+left 13 and 14 rows unacknowledged,
+about one in six, and five CVs were holes in both. The one run made
 with extra passes filled its 12 holes in four passes; two passes would have
 left two. After the normal collection the command therefore makes a bounded
 number of extra passes over the CVs that ended `no_response` for want of an
@@ -800,15 +800,20 @@ def test_a_main_track_sweep_is_not_told_about_passes_it_will_not_get(monkeypatch
 
 def test_the_plan_reads_get_a_larger_bound_than_the_selectors():
     """In three backups of the decoder this exists for, CV8 was never
-    acknowledged in three sessions; the one time it then answered it was the
-    fourth read."""
+    acknowledged in its leading reads (one session, then three, then three);
+    the one time it then answered it was the fourth read, in a shared
+    session."""
     assert PLAN_SINGLETON_READS > SINGLETON_READS
-    assert PLAN_SINGLETON_READS >= 4
+    # The exact value is published: CHANGELOG and the design spec both say "up
+    # to 6", so a change here is a change to both.
+    assert PLAN_SINGLETON_READS == 6
 
 
 def test_cv8_answering_on_its_fourth_session_is_in_time_for_the_plan(monkeypatch, tmp_path):
-    """The bench case: three sessions were not enough. The fourth is still a
-    leading read, so the catalog is chosen WITH the value and nothing is late."""
+    """Three sessions were not enough on the bench, both times three were
+    tried. A fourth one-CV session has never been run there; what is pinned is
+    that IF it answers, it is still a leading read, so the catalog is chosen
+    WITH the value and nothing is late."""
     fake = backup_tests._install(monkeypatch, HoleStation(singleton_script={8: _misses(8, 3)}))
     result, out = _run_json(tmp_path)
     assert result.exit_code == 0, result.stderr

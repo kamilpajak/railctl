@@ -1,7 +1,7 @@
 """`backup` survives a CV31/CV32/CV29/CV8 that was not acknowledged.
 
 Measured on a PIKO decoder on this station: some of its service-mode reads
-end in a no-acknowledgement (about one first read in six across a backup; CV8
+end in a no-acknowledgement (about one row in six across a backup; CV8
 in every leading read of three backups), and a backup that aborted on the
 first of its four leading reads never got as far as the file. The four are read one at
 a time, each in its own service session, and what is pinned here is what

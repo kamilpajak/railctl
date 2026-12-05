@@ -17,11 +17,11 @@ All notable changes to this project are documented in this file. The format foll
   times as long.
   - **What was measured - one decoder, one bench** (PIKO 52388; docs/probe-results.md,
     "A backup with extra passes read all 80"). Without passes, two backups of its 80
-    curated CVs left 13 and 14
-    unacknowledged, about one first read in six, and CV3, CV5, CV7, CV8 and CV57 were
+    curated CVs left 13 and 14 rows
+    unacknowledged, about one in six, and CV3, CV5, CV7, CV8 and CV57 were
     holes in both. One run with `--retry-passes 5` started from 12 holes: pass 1 asked 12
     and filled 9, pass 2 asked 3 and filled 1, pass 3 asked 2 and filled none, pass 4
-    asked 2 and filled both - 80 of 80, the four passes taking about 48 s of a 280 s run.
+    asked 2 and filled both - 80 of 80, the four passes taking about 54 s of a 280 s run.
     **With the default of 2, two holes would have remained in that run.** The default
     stays 2, for the curated set and for `--all`: one run does not say how many passes
     the next one needs, and a run that ends with holes says so. No sweep of that decoder
@@ -57,8 +57,10 @@ All notable changes to this project are documented in this file. The format foll
   - **CV29 and CV8 get up to 6 leading reads before the plan is made** (CV31 and CV32
     keep 3), each in its own session and reported by `backup.singleton_retried` as
     before. The set and the names hang on these two, and in three backups of the PIKO
-    CV8 was never acknowledged in three sessions; the one time it then answered was its
-    fourth read.
+    CV8 was never acknowledged in its leading reads (one session in the first, three in
+    each of the other two); the one time it then answered was its fourth read, inside a
+    session shared with other re-reads. Six one-CV sessions have not been run on the
+    bench: whether they get CV8 before the plan is made is not known.
   - **A CV29 or CV8 that still answers only on a pass is recorded, not applied - and
     the backup is then not complete.** Its row gets the value and nothing already
     decided is decided again: the rows keep their names and sources, `catalog.family`

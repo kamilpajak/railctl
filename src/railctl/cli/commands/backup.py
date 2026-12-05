@@ -317,16 +317,19 @@ NEUTRAL_PAGES: Final[frozenset[CvPage]] = frozenset({(0, 0), (0, 1)})
 #: exists for (PIKO 52388; docs/probe-results.md, "A backup with extra passes
 #: read all 80"): CV32 answered
 #: on its third session in one backup and CV29 on its third in another, and
-#: CV8 was not acknowledged in three sessions in any of three backups - which
-#: is why CV8 no longer stops here. Three unanswered sessions of one CV took
-#: 18.2 s in the 2026-12-05 run, so two selectors that stay silent cost about
-#: 36 s rather than hanging the backup.
+#: CV8 was not acknowledged in its leading reads in any of three backups -
+#: one session in the first, which had no repeat, and three in each of the
+#: other two - which is why CV8 no longer stops here. Three unanswered
+#: sessions of one CV took 18.2 s in the 2026-12-05 run, so two selectors that
+#: stay silent cost about 36 s rather than hanging the backup.
 #:
 #: This comment used to derive the number from "acknowledges about half its
 #: reads, so three misses in a row are roughly one run in eight". Neither
-#: figure was measured for a read inside a backup: there, about one first
-#: read in six went unacknowledged, and the misses did not fall evenly - the
-#: same five CVs were holes in both backups taken without passes.
+#: figure was measured for a leading read. What the two logged backups show
+#: for these one-CV sessions is 10 unanswered of 16 asked, where reads made in
+#: shared sessions left about one row in six unacknowledged - so a rate from
+#: one kind of read says nothing about the other, and no rate stands behind
+#: this number at all.
 SINGLETON_READS: Final[int] = 3
 
 #: The same bound for the two leading reads the PLAN hangs on: CV29 (which
@@ -339,14 +342,22 @@ SINGLETON_READS: Final[int] = 3
 #:
 #: What was measured, on one decoder on one bench (docs/probe-results.md, "A
 #: backup with extra passes read all 80"): in three backups of the PIKO 52388,
-#: CV8 was never acknowledged in its three sessions; the one time it was then
-#: seen to answer, it was its fourth read. CV29 answered on its third session
-#: once. Three unanswered CV8 sessions took 18.2 s in that run, so a CV8 that
-#: stays silent to this bound costs about 36 s where it cost about 18.
+#: CV8 was never acknowledged in its leading reads - one session in the first
+#: backup, three in each of the other two. The one time it was then seen to
+#: answer, it was its fourth read, and that read was NOT a fourth session of
+#: its own: it was a re-read inside a session shared with other CVs. CV29
+#: answered on its third session once. Three unanswered CV8 sessions took
+#: 18.2 s in that run, so a CV8 that stays silent to this bound costs about
+#: 36 s where it cost about 18.
 #:
-#: Six is the fourth read with a margin, and the margin is a choice: nothing
-#: measured says how many sessions CV8 needs, only that three were not enough
-#: three times out of three. It is also as many reads as an ordinary CV gets
+#: Six is a choice, not a measurement. Nothing measured says how many one-CV
+#: sessions CV8 needs, or that any number of them is enough: three were not,
+#: both times three were tried, and a fourth, fifth or sixth has never been
+#: run on the bench. In the two logged backups the leading one-CV sessions
+#: went unanswered 10 times in 16. If CV8 keeps missing them, a backup of that
+#: decoder spends the 36 s, still ends incomplete on a late CV8
+#: (`planned_without_manufacturer`), and a second backup may end the same way
+#: - which the warning says. Six is also as many reads as an ordinary CV gets
 #: at the most `--retry-passes` accepts.
 PLAN_SINGLETON_READS: Final[int] = 6
 
@@ -358,11 +369,11 @@ PLAN_SINGLETON_READS: Final[int] = 6
 #: "A backup with extra passes read all 80"), and nothing here predicts what a
 #: pass will fill:
 #:
-#: - Without passes, two backups of the 80 curated CVs left 13 and 14
-#:   unacknowledged: a first read went unanswered about one time in six.
-#:   ("About half" is the vendor tool's figure for eight single reads of CV7
-#:   and CV8, not a rate for a backup.) CV3, CV5, CV7, CV8 and CV57 were holes
-#:   in both, so the holes were not a fresh draw each time.
+#: - Without passes, two backups of the 80 curated CVs left 13 and 14 rows
+#:   unacknowledged, about one in six. ("About half" is the vendor tool's
+#:   figure for eight single reads of CV7 and CV8, not a rate for a backup.)
+#:   CV3, CV5, CV7, CV8 and CV57 were holes in both, where chance would share
+#:   2.3; that is one pair of runs and shows nothing about those CVs.
 #: - The one run WITH passes (2026-12-05, `--retry-passes 5`) started from 12
 #:   holes. Pass 1 asked 12 and filled 9; pass 2 asked 3 and filled 1; pass 3
 #:   asked 2 and filled none; pass 4 asked 2 and filled both. 80 of 80, and
@@ -379,7 +390,7 @@ PLAN_SINGLETON_READS: Final[int] = 6
 #:
 #: What it costs follows the holes. A pass reads each remaining hole once,
 #: `SERVICE_BATCH_SIZE` to a session. In that run the four passes - 19
-#: re-reads in five sessions - took about 48 s of 280 s; a re-read inside a
+#: re-reads in five sessions - took about 54 s of 280 s; a re-read inside a
 #: session cost about 1.7 s whether it was acknowledged or not, and the first
 #: row of each session arrived about 6 s after the row before it. The bound is
 #: therefore the set itself: a run in which most CVs are not acknowledged
@@ -1322,8 +1333,11 @@ class _Collection:
         speed-table rows already in the file. Half of that cannot be done at
         all and the rest would leave a file no single rule describes. So the
         row gets its value, every decision stays as it was taken, and this
-        warning names each one - the remedy, a second backup, is cheap and
-        yields a file planned WITH the value.
+        warning names each one. The remedy it offers is a second backup, and
+        whether that one gets the value in its leading reads is NOT measured:
+        on the decoder this exists for, CV8 missed them in three backups of
+        three (at one and at three sessions). The warning says so rather than
+        promising a file planned WITH the value.
 
         Recorded is not the same as clean. Each late answer adds a planning
         caveat to the document (`planning_caveats`), and a document carrying
