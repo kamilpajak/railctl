@@ -895,9 +895,10 @@ def test_the_incomplete_report_stops_naming_holes_but_never_stops_counting_them(
     """Thirteen holes are reported as twelve names and "and 1 more".
 
     A curated run has a handful of holes and naming them all IS the report.
-    `--all` changed the size of that list: most CV numbers are not implemented
-    in any decoder, so a 1024 CV sweep produces hundreds of them, and inlining
-    those puts a multi-kilobyte line on stderr and inside the JSON envelope.
+    `--all` changed the possible size of that list: a 1024 CV sweep of a
+    decoder that leaves many reads unacknowledged can produce hundreds of them
+    (the one measured sweep produced one), and inlining those would put a
+    multi-kilobyte line on stderr and inside the JSON envelope.
     The numbers themselves are not lost - `details` carries every one, and so
     does the file - which is why the cap is on the prose alone.
     """
@@ -1205,12 +1206,13 @@ def test_backup_ndjson_incomplete_run_still_ends_in_a_summary_naming_the_code(
     assert out.exists()
 
 
-def test_backup_ndjson_no_response_line_carries_attempts_and_the_file_row_does_not(
+def test_backup_ndjson_no_response_line_carries_attempts_and_so_does_the_file_row(
     monkeypatch, tmp_path
 ):
     # The design's no_response example line carries "attempts": 3, read off
-    # the error's own details; a silence that recorded no count emits no key,
-    # and the file row never carries one either way.
+    # the error's own details; a silence that recorded no count emits no key.
+    # The file row carries the same count: how hard a hole was looked for is
+    # part of what the hole means to whoever reads the file later.
     out = tmp_path / "attempts.json"
     _install(
         monkeypatch,
@@ -1234,7 +1236,9 @@ def test_backup_ndjson_no_response_line_carries_attempts_and_the_file_row_does_n
     uncounted = next(line for line in lines if line["type"] == "cv" and line["cv"] == 250)
     assert "attempts" not in uncounted
     row = next(r for r in json.loads(out.read_text(encoding="utf-8"))["cvs"] if r["cv"] == 253)
-    assert "attempts" not in row
+    assert row["attempts"] == 3
+    plain = next(r for r in json.loads(out.read_text(encoding="utf-8"))["cvs"] if r["cv"] == 250)
+    assert "attempts" not in plain
 
 
 def test_backup_ndjson_ctrl_c_streams_the_summary_after_the_partial_file(monkeypatch, tmp_path):
@@ -1458,8 +1462,8 @@ def test_backup_reads_selectors_and_cv29_as_singletons_then_identity_then_the_re
 # -- M11: the --all sweep ------------------------------------------------------
 #
 # The fake answers every CV, so a sweep over it is complete and exits 0. That is
-# not what the bench does - most CV numbers answer nothing and the run exits 9,
-# which the holes tests above already pin - but it is what makes the range, the
+# not what the one bench sweep did - one CV of 1024 did not answer and the run
+# ended incomplete, which the holes tests above already pin - but it is what makes the range, the
 # names, the sources and the determinism assertable without a decoder.
 
 
@@ -1949,15 +1953,18 @@ def test_the_unexercised_range_rides_the_ndjson_stream_as_an_event(monkeypatch, 
 
 
 def test_a_sweep_with_silent_cvs_is_incomplete_like_any_other_hole(monkeypatch, tmp_path):
-    # The bench case: most CV numbers are not implemented in any decoder, and
-    # this hardware cannot tell that from silence, so the sweep ends at 9 and
-    # the file is still the product.
+    # The bench case in kind: the one measured sweep (docs/probe-results.md,
+    # "CV1..CV1024 swept") answered on 1023 of 1024 CVs and ended incomplete
+    # on the one. The note says that, and no longer says "most CV numbers are
+    # not implemented", which that sweep contradicts.
     silent = {cv: DecoderNotRespondingError("no answer after 3 attempts", cv=cv) for cv in (60, 61)}
     _install(monkeypatch, FakeBackupStation(capabilities=SERVICE_CAPS, read_errors=silent))
     out = tmp_path / "holes-all.json"
     result = runner.invoke(app, _sweep_argv("--yes", out=str(out)))
     assert result.exit_code == DOMAIN_FAILURE_EXIT_CODE, result.stderr
-    assert "a sweep normally ends incomplete" in result.stdout
+    assert "1023 of 1024" in result.stdout
+    assert "most CV numbers" not in result.stdout
+    assert "normally ends" not in result.stdout
     assert "the file is the product either way" in result.stdout
     assert read_backup(out).summary["no_response"] == 2
 

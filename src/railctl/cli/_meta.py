@@ -34,6 +34,12 @@ from typing import Any, Final, Literal
 import typer
 
 from railctl import errors
+from railctl.backup.types import (
+    CAVEAT_PLANNED_WITHOUT_CV29,
+    CAVEAT_PLANNED_WITHOUT_MANUFACTURER,
+    INCOMPLETE_HOLES,
+    INCOMPLETE_INTERRUPTED,
+)
 from railctl.cli.config import DEFAULT_TARGET
 from railctl.cli.deps import (
     ALLOWED_COLORS,
@@ -902,6 +908,41 @@ BACKUP_PAGE_OPT = Option(
     type="string",
     default=None,
 )
+#: The default and the ceiling of `--retry-passes`. They live here, not in
+#: `commands/backup.py`, only because this module cannot import a command; the
+#: reasoning for both numbers is beside `HOLE_PASSES` there.
+BACKUP_RETRY_PASSES_DEFAULT: Final[int] = 2
+BACKUP_RETRY_PASSES_MAX: Final[int] = 5
+#: The warning that summarises the passes. Named here because the option's
+#: help quotes it, and `commands/backup.py` emits it under this same constant.
+BACKUP_HOLES_RETRIED_EVENT: Final[str] = "backup.holes_retried"
+#: Said when CV29 or CV8 answered only on an extra pass; named here for the
+#: same reason.
+BACKUP_LATE_ANSWER_EVENT: Final[str] = "backup.late_answer_not_applied"
+#: The ndjson line type of one re-read; `commands/backup.py` emits it under
+#: this same constant.
+BACKUP_REREAD_LINE: Final[str] = "cv_reread"
+#: This row's help is also where `railctl schema` documents how the ndjson
+#: stream reports a re-read: the manifest publishes command and option help and
+#: nothing about stream lines, so the rule rides on the option that causes it.
+BACKUP_RETRY_PASSES_OPT = Option(
+    name="--retry-passes",
+    help=(
+        f"how many extra passes re-read the CVs that were not acknowledged, 0 to "
+        f"{BACKUP_RETRY_PASSES_MAX}; 0 turns them off. Programming track only. A CV that "
+        f"answers on a pass is filled in, one that never does stays no_response, and the "
+        f"{BACKUP_HOLES_RETRIED_EVENT} warning lists both; a CV29 or CV8 that answers only "
+        f"on a pass is recorded, re-plans nothing and leaves the file incomplete, which "
+        f"{BACKUP_LATE_ANSWER_EVENT} says. Each pass re-reads every CV still "
+        f"unacknowledged, so a run in which most are takes up to passes + 1 times as long; "
+        f"no pass is made when nothing answered at all. In ndjson there is still exactly "
+        f"one cv line per planned CV; every re-read is a {BACKUP_REREAD_LINE} line after "
+        f"them, carrying pass and attempts, and the last line of a CV, of either type, is "
+        f"the row in the file"
+    ),
+    type="integer",
+    default=BACKUP_RETRY_PASSES_DEFAULT,
+)
 
 #: `cv read`'s whole family, unchanged: a backup is a batch of CV reads through
 #: the same station paths, so everything that family can produce - the
@@ -951,6 +992,7 @@ _BACKUP = CommandMeta(
         BACKUP_ALL_OPT,
         BACKUP_MODE_OPT,
         BACKUP_PAGE_OPT,
+        BACKUP_RETRY_PASSES_OPT,
     ),
 )
 
@@ -1018,8 +1060,11 @@ RESTORE_INCLUDE_SWEEP_OPT = Option(
 RESTORE_ALLOW_INCOMPLETE_OPT = Option(
     name="--allow-incomplete",
     help=(
-        "restore from a file with holes; the holes themselves are never written, "
-        "with or without this"
+        "restore from an incomplete file: one with holes, or one whose set was planned "
+        "without CV8 or CV29 because that value answered only on an extra pass of the "
+        "backup (details.reasons on the refusal says which). The holes themselves are "
+        "never written, with or without this, and it does not get a file past the "
+        "refusal of a decoder that is not a ZIMO"
     ),
     type="boolean",
     default=False,
@@ -1428,7 +1473,52 @@ def _error_classes(root: type[errors.RailctlError]) -> set[type[errors.RailctlEr
 #: it can take. A row whose code is not here publishes NO `details` key in the manifest.
 #: Absent rather than empty on purpose: an empty list would claim the error carries no
 #: details at all, and most carry some that nothing has documented yet.
+#: `details.reasons` of the two errors an incomplete backup file produces: why
+#: `summary.complete` is false, as the tokens `BackupDocument.incomplete_reasons`
+#: returns. One field for both rows, built from the constants that property is built
+#: from, so a reason cannot be added there without a value here failing a test.
+_INCOMPLETE_REASONS_FIELD: Final[dict[str, object]] = {
+    "name": "reasons",
+    "summary": (
+        "Why the backup file is not complete: a list, in a fixed order, never empty on "
+        "this error. A file can be incomplete with every row ok - the two planned_without "
+        "values - so the counts alone do not say why."
+    ),
+    "values": [
+        {
+            "value": INCOMPLETE_HOLES,
+            "summary": (
+                "At least one row is no_response or error. A no_response row is unknown, "
+                "not absent."
+            ),
+        },
+        {
+            "value": INCOMPLETE_INTERRUPTED,
+            "summary": 'The file is the partial one an interrupted backup left ("interrupted": true).',
+        },
+        {
+            "value": CAVEAT_PLANNED_WITHOUT_MANUFACTURER,
+            "summary": (
+                "CV8 answered only on an extra pass, after the set had been planned and the "
+                'rows named for a decoder of unknown make: catalog.family is "unknown" and '
+                "the vendor CVs are in the file unnamed. The file's caveats array carries "
+                "the same code."
+            ),
+        },
+        {
+            "value": CAVEAT_PLANNED_WITHOUT_CV29,
+            "summary": (
+                "CV29 answered only on an extra pass, after the set had been planned "
+                "without it: the file holds the speed-table CVs whether or not the decoder "
+                "uses the table. The file's caveats array carries the same code."
+            ),
+        },
+    ],
+}
+
 _ERROR_DETAIL_FIELDS: Final[dict[str, tuple[dict[str, object], ...]]] = {
+    errors.BackupIncompleteError.code: (_INCOMPLETE_REASONS_FIELD,),
+    errors.RestoreFileIncompleteError.code: (_INCOMPLETE_REASONS_FIELD,),
     errors.DecoderNoAckError.code: (
         {
             "name": errors.NO_ACK_SOURCE_KEY,
@@ -1613,11 +1703,18 @@ _COMMAND_EXIT_MEANINGS: Final[dict[str, dict[int, str]]] = {
             "the backup ran and the file was written, but it has holes - a no_response or "
             "error row (code backup_incomplete); or the backup file itself could not be "
             "written (code backup_file); or a station or programming failure stopped it. A "
-            "skipped row never causes this - a recorded decision is not a hole. An --all "
-            "sweep NORMALLY ends here: most CV numbers are not implemented in any decoder, "
-            'and silence and "this CV does not exist" cannot be told apart on this '
-            "hardware, so those rows are no_response and the file is incomplete by "
-            "definition. The file is the product either way. An interrupt is exit 130 and "
+            "skipped row never causes this - a recorded decision is not a hole. On the "
+            "programming track a CV that was not acknowledged is read again first, a "
+            "bounded number of times (--retry-passes), and only one still silent after "
+            "that is a hole: unknown, not absent. A file with no hole is incomplete "
+            "too, under the same code, when CV8 or CV29 answered only on such a pass: its "
+            "set was planned without that value, and details.reasons says which "
+            "(planned_without_manufacturer, planned_without_cv29; holes for the rest). An --all "
+            "sweep ends here whenever one CV stays unacknowledged: silence and "
+            '"this CV does not exist" cannot be told apart on this hardware, so such a '
+            "row is no_response and the file is incomplete. The one sweep measured on "
+            "this bench got an answer from 1023 of 1024 CVs and ended here on the one. "
+            "The file is the product either way. An interrupt is exit 130 and "
             'leaves the partial file carrying "interrupted": true'
         )
     },
@@ -1635,7 +1732,8 @@ _COMMAND_EXIT_MEANINGS: Final[dict[str, dict[int, str]]] = {
             "the file came from - or, details.reason identity_unverifiable, it is not a ZIMO "
             "and so has no serial to tell it from another decoder of its make: a restore "
             "onto it is refused, dry run included, with no override, while backup and diff "
-            "still work); restore_file_incomplete (the file has holes and "
+            "still work); restore_file_incomplete (the file is incomplete - it has holes, or "
+            "its set was planned without CV8 or CV29, details.reasons says which - and "
             "--allow-incomplete was not given); programming_locked (live CV144 is not 0 on a "
             "decoder family that locks on it); address_set_incomplete (--with-address with "
             "CV1/CV17/CV18/CV29 not all ok in the file); or backup_file (the file is "

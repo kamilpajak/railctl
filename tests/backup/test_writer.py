@@ -238,10 +238,10 @@ def test_a_decoder_field_that_failed_to_read_is_omitted_not_nulled():
     assert list(decoder) == ["manufacturer_id", "decoder_type"]
 
 
-def test_attempts_never_reaches_the_file_row():
-    # `attempts` is stream-side metadata (the ndjson `cv` line carries it);
-    # the file writer emits its explicit keys only, so the row stays the
-    # design example's shape whether or not the record holds a count.
+def test_attempts_reaches_the_file_row_when_it_took_more_than_one():
+    # Stream-only until 2026-12-05. A hole that was looked for three times and
+    # one that was looked for once are not the same evidence, and the file is
+    # what is read months later.
     record = CvRecord(
         cv=253,
         name="serial_byte_3",
@@ -250,7 +250,7 @@ def test_attempts_never_reaches_the_file_row():
         attempts=3,
     )
     row = json.loads(write_backup(make_document(cvs=(record,))))["cvs"][0]
-    assert "attempts" not in row
+    assert row["attempts"] == 3
 
 
 def test_the_writer_accepts_the_readers_boundary_cv_numbers_and_values():
@@ -332,3 +332,46 @@ def test_page_known_is_absent_when_true_and_sits_before_interrupted_when_false()
     assert list(unknown) == [*TOP_LEVEL_KEYS[:-1], "page_known", "interrupted", "cvs"]
     assert unknown["page_known"] is False
     assert unknown["page"] == [0, 0]
+
+
+# -- provenance of a row that took more than one read --------------------------
+
+
+def _row_of(document, cv: int) -> dict[str, object]:
+    return next(row for row in json.loads(write_backup(document))["cvs"] if row["cv"] == cv)
+
+
+def test_a_value_accepted_on_a_later_pass_says_so_in_its_row():
+    late = CvRecord(
+        cv=3, name="accel_rate", status=ReadStatus.OK, value=150, attempts=2, retry_pass=1
+    )
+    row = _row_of(make_document(cvs=(late,)), 3)
+    # After the keys every row has, so an older reader meets nothing new first.
+    assert list(row) == ["cv", "name", "status", "value", "source", "attempts", "pass"]
+    assert (row["attempts"], row["pass"]) == (2, 1)
+
+
+@pytest.mark.parametrize("attempts", [None, 1])
+def test_a_row_read_once_carries_no_provenance_keys(attempts):
+    plain = CvRecord(cv=3, name="accel_rate", status=ReadStatus.OK, value=150, attempts=attempts)
+    assert list(_row_of(make_document(cvs=(plain,)), 3)) == [
+        "cv",
+        "name",
+        "status",
+        "value",
+        "source",
+    ]
+
+
+def test_a_hole_carries_its_attempts_and_never_a_pass():
+    hole = CvRecord(
+        cv=28,
+        name="railcom_config",
+        status=ReadStatus.NO_RESPONSE,
+        detail="no acknowledgement",
+        attempts=4,
+        retry_pass=3,
+    )
+    row = _row_of(make_document(cvs=(hole,)), 28)
+    assert list(row) == ["cv", "name", "status", "source", "detail", "attempts"]
+    assert row["attempts"] == 4
