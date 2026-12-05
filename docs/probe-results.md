@@ -2865,3 +2865,117 @@ The owner heard sound from the locomotive's speaker with F0 on, at least three t
 session. This contradicts "The locomotive has no speaker fitted" in the CV523 cross-encoding
 section; whether a speaker was fitted after that run, or it was missed then, is not known. The
 CV523 listening test that section could not run is therefore runnable now.
+
+## A second decoder reads half the time, in the vendor's own tool too — 2026-12-04, cause NOT established
+
+A PIKO 52388 (SM41) was put on the programming track on 2026-12-03 and 2026-12-04. Its decoder
+answers `CV8 = 162` (PIKO) and `CV7 = 21`. **Its CVs are as delivered by the dealer, not factory:**
+the dealer loaded the sound project for this locomotive and may have changed other CVs (owner,
+2026-12-04). Nothing was written to it on this bench.
+
+Service-mode reads of this decoder fail about half the time. The measurement that matters was
+taken **without railctl**, so that railctl's own sequencing could not be the instrument at fault.
+
+### The vendor's Windows tool, same station, same settings, two decoders
+
+YaMoRC's configuration program, *Programming Properties → CV Programming*, mode *Service*, the
+read button of the CV row, one click per read, a few seconds apart (interval not timed). The
+station's port was detached from WSL for this, so railctl was not connected. Values, status and
+the *Programming Track Current* field are from the owner's screenshots, one per read. The
+program's version was not recorded.
+
+| # | decoder | CV | status | value shown | against the true value | idle current shown |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | PIKO | 8 | OK | 162 | — | 44 mA |
+| 2 | PIKO | 7 | FAIL | 5 | bit 4 missing | 45 mA |
+| 3 | PIKO | 8 | FAIL | 178 | bit 4 extra | 46 mA |
+| 4 | PIKO | 7 | OK | 21 | — | 46 mA |
+| 5 | PIKO | 8 | FAIL | 130 | bit 5 missing | 45 mA |
+| 6 | PIKO | 7 | OK | 21 | — | 45 mA |
+| 7 | PIKO | 8 | FAIL | 178 | bit 4 extra | 46 mA |
+| 8 | PIKO | 7 | OK | 21 | — | 45 mA |
+| 9 | ZIMO (locomotive 3) | 8 | OK | 145 | — | 1 mA |
+| 10 | ZIMO | 7 | OK | 5 | — | 3 mA |
+| 11 | ZIMO | 8 | OK | 145 | — | 1 mA |
+| 12 | ZIMO | 7 | OK | 5 | — | 2 mA |
+
+PIKO 4 of 8, ZIMO 4 of 4. The ZIMO values match every earlier read in this file (`CV7=5`,
+`CV8=145`). The PIKO locomotive crept forward a fraction of a millimetre per read, always the same
+way, in this tool as it had under railctl (owner-observed). The ZIMO did not move (owner, when asked afterwards).
+
+Three things follow from the table and nothing more:
+
+- **The failures are not railctl's.** Half of the reads fail with railctl out of the loop.
+- **Acknowledgements are both lost and invented.** Rows 2 and 5 show a set bit that was not
+  acknowledged; rows 3 and 7 show an acknowledgement for a bit that is clear. The tool reported
+  FAIL for all four.
+- **The value shown beside FAIL is not a reading.** It differs from the value the same CV gives
+  beside OK.
+
+### The same tool, not connected, shows a value and the word OK
+
+Before the port was detached from WSL the owner clicked read "a few dozen times". The dialog
+opened normally, *Value* stayed `0`, *Programming Track Current* stayed `0 mA`, and the status
+field kept showing the word `OK` in plain text — not the green `OK` of a completed read. Nothing
+on the dialog said that no station was reachable. A `0` from this tool is therefore a reading only
+when the status field is green.
+
+### The programming-track settings in force
+
+From the owner's screenshots of the same program, 2026-12-04. Believed to be as delivered; the
+manual gives no defaults to check that against (YD7010 manual, p. 25, which also says to contact
+support before changing them).
+
+| setting | value |
+| --- | --- |
+| ACK Delta current | 55 mA |
+| Max. Programming current | 750 mA |
+| Short circuit delay | 30 ms |
+| Pre-ambles | 16 |
+| Reset packets start | 27 |
+| Programming packets | 8 |
+| Reset packets continued | 9 |
+| Switchover delay | 1000 ms |
+| Power Stable delay | 1000 ms |
+| DCC packet type until power stable | IDLE |
+| POM packet repeat count | 12 |
+
+### Under railctl, earlier the same day
+
+`tests/hardware/test_service_read_confirmation.py` on the `feat/confirm-reads` branch (PR #87),
+PIKO on the programming track, 717 s, log without timestamps. Fifty-three reads returned a value
+and all agreed with each other (`CV1=3 CV7=21 CV8=162 CV29=14 CV251=0`). Success rates moved
+during the run with nothing changed: `CV8` alone answered 5 of 10, and a few minutes later fifteen
+single reads in a row answered 0 of 15. The test's invocations run back to back in one process,
+and every first attempt of an invocation failed (46 of 46). "The session gap crosses invocations"
+above describes a failure of that shape on the ZIMO, so first-attempt counts from this run are not
+evidence about the decoder.
+
+A backup taken the same day read 67 of 80 CVs. Every CV above 256 that could be compared equals
+the CV 256 below it (`CV273/274 = 195/232 = CV17/18`). Whether the decoder mirrors them or the
+address wraps was not tested.
+
+### What this does NOT establish
+
+- **Not the cause.** A 45 mA idle draw against a 55 mA acknowledgement threshold, an
+  acknowledgement pulse longer or later than the station's window, the 16 pre-ambles, and the
+  dealer's configuration of this decoder are all compatible with the table. None was varied.
+- **Not that the idle current matters.** It is the one visible difference between the two
+  decoders in the same tool (44–46 mA against 1–3 mA). It was not changed, so it is a
+  correlation across two decoders.
+- **Not that bit 4 is special.** Three of the four failures involve bit 4, and both invented
+  acknowledgements sit one bit below a set bit of `CV8`. Four failures cannot carry a pattern.
+- **Not how the tool decides FAIL.** A closing verify that disagrees with the bit-wise pass would
+  produce these rows; the tool's procedure was not observed on the wire.
+- **Not that the decoder violates RCN-216's alternating-polarity rule.** One-way creep is what a
+  decoder that does not alternate would do; gear backlash taken up in one direction would look
+  the same.
+- **Not that a wrong value can pass as OK.** None did in 8 vendor-tool reads and 53 railctl
+  reads. Invented acknowledgements exist, so it is possible in principle, and 0 in 61 bounds the
+  rate only loosely.
+- **Not that `CV251 = 0` and `CV125 = 0` are real zeros.** A bit-wise read in which no bit is
+  acknowledged also assembles `0`; whether the station tells the two apart for this decoder was
+  not tested.
+- **Not that the ZIMO is immune.** Four reads, on one day.
+- **Not that any setting should change.** No setting was touched. The manufacturer has not been
+  asked yet.
