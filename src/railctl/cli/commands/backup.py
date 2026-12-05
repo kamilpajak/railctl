@@ -52,11 +52,16 @@ NDJSON is this command's streaming mode and bypasses `run()` the same way
 `summary` line as the LAST line even on error and on Ctrl-C - once the
 station is open, no ending may leave the stream without one.
 
-A `cv` line is normally one per planned CV. An extra pass adds more: every
-re-read is a further `cv` line for a CV already reported, carrying `pass`
-(which pass, from 1) and `attempts`. A consumer reading in order keeps the
-LAST `cv` line of each CV - that is the row the file holds - and the lines
-without `pass` are still exactly `start.total` of them.
+A `cv` line is one per planned CV, always: exactly `start.total` of them, each
+CV once, in the order the collection read them - so the last `cv` line is
+still the last CV the collection completed, as the design says. An extra pass
+never adds one. Every re-read is a line of its own type, `cv_reread`
+(`REREAD_LINE`), with the fields of a `cv` line plus `pass` (which pass, from
+1) and `attempts`; all of them come after the last `cv` line. The row the file
+holds for a CV is its `cv` line unless a `cv_reread` followed, and then its
+last `cv_reread`. `summary` counts those final rows, so a consumer that tallies
+`cv` lines alone and ignores the new type can count more `no_response` than the
+summary does.
 
 The other stream shape that surprises: `start` carries the planned total, which
 is not known until CV29 has been read, so a failure BEFORE that point (the
@@ -117,6 +122,7 @@ from railctl.cli._meta import (
     BACKUP_NOTE_OPT,
     BACKUP_OUT_OPT,
     BACKUP_PAGE_OPT,
+    BACKUP_REREAD_LINE,
     BACKUP_RETRY_PASSES_DEFAULT,
     BACKUP_RETRY_PASSES_MAX,
     BACKUP_RETRY_PASSES_OPT,
@@ -370,6 +376,11 @@ HOLE_PASSES: Final[int] = BACKUP_RETRY_PASSES_DEFAULT
 #: is far more likely one that never acknowledges than one still owed a
 #: chance, and every further pass only buys the same answer for more time.
 HOLE_PASSES_MAX: Final[int] = BACKUP_RETRY_PASSES_MAX
+
+#: The ndjson line type of one re-read made by an extra pass. Additive: `cv`
+#: lines are exactly as many, and mean exactly what they meant, as before the
+#: passes existed. Named in `_meta` because the option's help documents it.
+REREAD_LINE: Final[str] = BACKUP_REREAD_LINE
 
 #: The warnings (and ndjson `event` names) a softened leading read produces.
 #: Stable: a caller routes on these.
@@ -2521,14 +2532,17 @@ def _run_ndjson(
             fields["detail"] = record.detail
         if record.attempts is not None:
             fields["attempts"] = record.attempts
-        if record.retry_pass is not None:
-            # A SUPERSEDING line: this CV was already reported, and an extra
-            # pass read it again. The last `cv` line of a CV is the row the
-            # file holds; the lines without `pass` are the planned total.
-            fields["pass"] = record.retry_pass
         if result is not None:
             fields["elapsed_ms"] = round(result.elapsed * 1000)
-        stream.event("cv", **fields)
+        if record.retry_pass is None:
+            stream.event("cv", **fields)
+            return
+        # This CV already has its `cv` line, and an extra pass read it again.
+        # Its own type rather than a second `cv` line: a consumer written to
+        # the design - one `cv` line per CV, restart from the last one -
+        # would otherwise append a duplicate row or restart from a CV in the
+        # middle of the set.
+        stream.event(REREAD_LINE, **{**fields, "pass": record.retry_pass})
 
     station = None
     backup_run: _BackupRun | None = None

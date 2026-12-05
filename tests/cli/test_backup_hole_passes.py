@@ -39,6 +39,7 @@ from railctl.cli.commands.backup import (
     HOLES_RETRIED_EVENT,
     LATE_ANSWER_EVENT,
     PLAN_SINGLETON_READS,
+    REREAD_LINE,
     SINGLETON_READS,
     SINGLETON_RETRIED_EVENT,
     STOPPED_NOTHING_ANSWERED,
@@ -402,11 +403,14 @@ def test_a_typed_number_of_passes_survives_into_a_suggested_retry(monkeypatch, t
     assert suggestion[position + 1] == "1"
 
 
-def test_the_help_text_says_how_a_stream_row_is_superseded():
+def test_the_help_text_says_how_the_stream_reports_a_re_read():
     """`railctl schema` publishes option help; that is where the rule lives."""
     text = BACKUP_RETRY_PASSES_OPT.help
     assert "ndjson" in text
-    assert "last cv line" in text
+    assert REREAD_LINE in text
+    # The two things a consumer needs: what counts, and what wins.
+    assert "one cv line per planned CV" in text
+    assert "last line of a CV" in text
     assert HOLES_RETRIED_EVENT in text
     assert LATE_ANSWER_EVENT in text
     assert "0 turns" in text
@@ -436,43 +440,57 @@ def test_a_main_track_backup_makes_no_extra_pass(monkeypatch, tmp_path):
 # -- the stream -------------------------------------------------------------------
 
 
-def test_ndjson_supersedes_a_row_with_a_later_cv_line_for_the_same_cv(monkeypatch, tmp_path):
+def _stream(result):
+    lines = backup_tests._ndjson_lines(result.stdout)
+    cv_lines = [line for line in lines if line["type"] == "cv"]
+    rereads = [line for line in lines if line["type"] == REREAD_LINE]
+    return lines, cv_lines, rereads
+
+
+def test_ndjson_reports_a_re_read_as_its_own_line_type(monkeypatch, tmp_path):
+    """`cv` lines stay what the design says they are: one per planned CV, the
+    collection's own, so "the last `cv` line is the last completed CV" still
+    holds and a consumer that appends them gets no duplicate. What an extra
+    pass finds is a `cv_reread` line."""
     backup_tests._install(
         monkeypatch, HoleStation(batch_script={A: _misses(A, 1), B: _misses(B, 2)})
     )
     result, out = _run_ndjson(tmp_path)
     assert result.exit_code == 0, result.stderr
-    lines = backup_tests._ndjson_lines(result.stdout)
+    lines, cv_lines, rereads = _stream(result)
+    assert REREAD_LINE == "cv_reread"
     assert [line["sequence"] for line in lines] == list(range(len(lines)))
     (start,) = [line for line in lines if line["type"] == "start"]
-    cv_lines = [line for line in lines if line["type"] == "cv"]
-    # The first pass of the stream is what it always was: one line per planned CV.
-    first = [line for line in cv_lines if "pass" not in line]
-    assert len(first) == start["total"]
-    assert len({line["cv"] for line in first}) == start["total"]
-    for_a = [line for line in cv_lines if line["cv"] == A]
-    assert [line["status"] for line in for_a] == ["no_response", "ok"]
-    assert "pass" not in for_a[0]
-    assert for_a[1]["pass"] == 1
-    assert for_a[1]["attempts"] == 2
-    assert for_a[1]["value"] == backup_tests.DEFAULT_VALUE
-    for_b = [line for line in cv_lines if line["cv"] == B]
-    assert [(line["status"], line.get("pass"), line.get("attempts")) for line in for_b] == [
-        ("no_response", None, None),
+    # Exactly `total` lines of the original type, each CV once, none marked.
+    assert len(cv_lines) == start["total"]
+    assert len({line["cv"] for line in cv_lines}) == start["total"]
+    assert not [line for line in cv_lines if "pass" in line]
+    by_cv = {line["cv"]: line for line in cv_lines}
+    assert by_cv[A]["status"] == by_cv[B]["status"] == "no_response"
+    # Every re-read is after every `cv` line: the collection ends, then the passes.
+    assert min(line["sequence"] for line in rereads) > max(line["sequence"] for line in cv_lines)
+    for_a = [line for line in rereads if line["cv"] == A]
+    assert [(line["status"], line["pass"], line["attempts"]) for line in for_a] == [("ok", 1, 2)]
+    assert for_a[0]["value"] == backup_tests.DEFAULT_VALUE
+    assert for_a[0]["name"] == by_cv[A]["name"]
+    for_b = [line for line in rereads if line["cv"] == B]
+    assert [(line["status"], line["pass"], line["attempts"]) for line in for_b] == [
         ("no_response", 1, 2),
         ("ok", 2, 3),
     ]
-    # Read in order, last line per CV wins - and that is what the file holds.
-    last = {line["cv"]: line for line in cv_lines}
+    assert {line["cv"] for line in rereads} == {A, B}
+    # The file's rows: the `cv` lines, with each CV's last re-read laid over them.
+    final = {line["cv"]: line for line in [*cv_lines, *rereads]}
     on_disk = {record.cv: record for record in read_backup(out).cvs}
-    assert {cv: line["status"] for cv, line in last.items()} == {
-        cv: record.status.value for cv, record in on_disk.items()
+    assert {cv: (line["status"], line.get("value")) for cv, line in final.items()} == {
+        cv: (record.status.value, record.value) for cv, record in on_disk.items()
     }
-    # The warning is an event after the rows it summarises and before the summary.
+    # The warning is an event after the lines it summarises and before the summary.
     (event,) = [line for line in lines if line.get("name") == HOLES_RETRIED_EVENT]
     assert event["sequence"] > for_b[-1]["sequence"]
     summary = lines[-1]
     assert summary["type"] == "summary"
+    # The summary counts the FINAL rows, so it can differ from a tally of `cv` lines.
     assert summary["no_response"] == 0
     assert summary["ok"] + summary["skipped"] == summary["requested"] == start["total"]
     assert summary["complete"] is True
@@ -483,16 +501,28 @@ def test_ndjson_of_a_cv_that_never_answers_ends_incomplete_as_before(monkeypatch
     backup_tests._install(monkeypatch, HoleStation(read_errors={A: _no_ack(A)}))
     result, _ = _run_ndjson(tmp_path)
     assert result.exit_code == DOMAIN_FAILURE_EXIT_CODE
-    lines = backup_tests._ndjson_lines(result.stdout)
-    for_a = [line for line in lines if line["type"] == "cv" and line["cv"] == A]
-    assert [line["status"] for line in for_a] == ["no_response"] * (1 + HOLE_PASSES)
-    assert for_a[-1]["attempts"] == 1 + HOLE_PASSES
+    lines, cv_lines, rereads = _stream(result)
+    (first,) = [line for line in cv_lines if line["cv"] == A]
+    assert first["status"] == "no_response"
+    again = [line for line in rereads if line["cv"] == A]
+    assert [(line["status"], line["pass"]) for line in again] == [
+        ("no_response", number) for number in range(1, HOLE_PASSES + 1)
+    ]
+    assert again[-1]["attempts"] == 1 + HOLE_PASSES
     assert lines[-1]["no_response"] == 1
     assert lines[-1]["complete"] is False
     assert lines[-1]["exit_code"] == DOMAIN_FAILURE_EXIT_CODE
     envelope = backup_tests._stderr_envelope(result)
     assert envelope["code"] == "backup_incomplete"
     assert HOLES_RETRIED_EVENT in [w["name"] for w in envelope["warnings"]]
+
+
+def test_a_stream_without_a_pass_has_no_line_of_the_new_type(monkeypatch, tmp_path):
+    backup_tests._install(monkeypatch, HoleStation())
+    result, _ = _run_ndjson(tmp_path)
+    lines, _, rereads = _stream(result)
+    assert rereads == []
+    assert {line["type"] for line in lines} == {"start", "cv", "summary"}
 
 
 def test_the_human_row_of_a_filled_cv_says_how_many_reads_it_took(monkeypatch, tmp_path):
@@ -1038,7 +1068,8 @@ def test_ndjson_honours_zero_passes(monkeypatch, tmp_path):
     assert result.exit_code == DOMAIN_FAILURE_EXIT_CODE
     assert _pass_batches(fake) == []
     lines = backup_tests._ndjson_lines(result.stdout)
-    assert not [line for line in lines if line["type"] == "cv" and "pass" in line]
+    assert not [line for line in lines if line["type"] == REREAD_LINE]
+    assert not [line for line in lines if "pass" in line]
     assert not [line for line in lines if line.get("name") == HOLES_RETRIED_EVENT]
     assert lines[-1]["no_response"] == 1
     assert lines[-1]["complete"] is False
