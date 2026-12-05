@@ -1332,6 +1332,12 @@ class _Collection:
         self._record(record, result, error)
         return attempts
 
+    def _row_value(self, cv: int) -> int | None:
+        """The value the row of `cv` holds now, a late fill included; `None`
+        for a row without one and for a CV this run has no row for."""
+        record = self.records.get(cv)
+        return None if record is None else record.value
+
     def _note_late_answers(self, filled: list[_Fill]) -> None:
         """Say what a late CV29 or CV8 did NOT change, and mark the file for it.
 
@@ -1405,8 +1411,7 @@ class _Collection:
                     f"speed-table CVs had been read without it: they stay in the file and "
                     f"speed_table_included stays true, and CV{cv} now says whether the "
                     f"decoder has the table selected. The file is marked incomplete for it "
-                    f"(caveat {code}): restore refuses it unless --allow-incomplete is "
-                    f"given, and then writes the speed-table rows back like any other row"
+                    f"(caveat {code}): {late_cv29_restore_note(self._row_value(MANUFACTURER_CV))}"
                 )
                 message = (
                     f"CV{cv} was not acknowledged in its leading reads and answered only "
@@ -1630,8 +1635,9 @@ class _Collection:
         ]
         self._notice(
             CV29_UNKNOWN_EVENT,
-            f"CV29 did not answer, so whether the decoder uses its own speed table is "
-            f"unknown. The {len(speed_table)} speed-table CVs were read as well rather "
+            f"CV29 was not acknowledged in its leading reads, so the set was planned "
+            f"without knowing whether the decoder uses its own speed table. The "
+            f"{len(speed_table)} speed-table CVs were read as well rather "
             f"than left out on a guess; speed_table_included says they are in the file, "
             f"not that the decoder has the table selected",
             {"speed_table_cvs": speed_table},
@@ -2299,6 +2305,39 @@ def late_manufacturer_restore_note(manufacturer_id: int) -> str:
             "so on this ZIMO the rows recorded unnamed are written back as ZIMO's CVs "
             "without --include-sweep"
         )
+    return (
+        f"restore refuses this file - as incomplete, and with --allow-incomplete as well, "
+        f"because CV8 = {manufacturer_id} is not a ZIMO ({ZIMO_MANUFACTURER_ID}) and "
+        f"restore runs on no decoder it can tell apart by make alone"
+    )
+
+
+def late_cv29_restore_note(manufacturer_id: int | None) -> str:
+    """What `restore` does with a file whose CV29 answered only on an extra pass.
+
+    It depends on the make, exactly as `late_manufacturer_restore_note` does,
+    and this text said the ZIMO case for every decoder: "restore refuses it
+    unless --allow-incomplete is given, and then writes the speed-table rows
+    back like any other row". On a decoder that is not a ZIMO restore refuses
+    past that flag too (`decoder_identity_mismatch`, `identity_unverifiable`)
+    - and the decoder this exists for is a PIKO whose CV29 needed three
+    leading sessions in one backup. `manufacturer_id` is the file's CV8 row,
+    on time or late; `None` when CV8 has no value, and then both endings are
+    named, because which applies is not known.
+    `tests/cli/test_backup_hole_passes.py` runs `restore` on such files.
+    """
+    allowed = (
+        "restore refuses this file as incomplete unless --allow-incomplete is given, and "
+        "then writes the speed-table rows back like any other row"
+    )
+    if manufacturer_id is None:
+        return (
+            f"CV8 did not answer, so the make is unknown and what restore does follows the "
+            f"decoder's live CV8 - on a ZIMO, {allowed}; on any other make restore refuses "
+            f"the file whatever the flags"
+        )
+    if is_zimo(manufacturer_id):
+        return allowed
     return (
         f"restore refuses this file - as incomplete, and with --allow-incomplete as well, "
         f"because CV8 = {manufacturer_id} is not a ZIMO ({ZIMO_MANUFACTURER_ID}) and "

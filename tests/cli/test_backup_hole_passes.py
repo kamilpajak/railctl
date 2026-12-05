@@ -981,7 +981,16 @@ def test_a_late_cv29_does_not_let_the_file_pass_as_a_complete_backup(monkeypatch
             }
         ]
     }
-    assert _warnings(result, "backup.cv29_unknown")
+    # One envelope may not call CV29 both unknown and known: this notice is
+    # published although the row was filled later, so it speaks of the
+    # leading reads and of what was PLANNED, which stays true.
+    (unknown,) = _warnings(result, "backup.cv29_unknown")
+    assert "did not answer" not in unknown["message"]
+    assert "not acknowledged in its leading reads" in unknown["message"]
+    assert "planned without knowing" in unknown["message"]
+    # On a ZIMO (the fake's default make) restore takes the file once allowed.
+    assert "--allow-incomplete" in late["message"]
+    assert "like any other row" in late["message"]
     (incomplete,) = _warnings(result, "backup.incomplete")
     assert incomplete["details"]["reasons"] == [CAVEAT_PLANNED_WITHOUT_CV29]
 
@@ -1485,6 +1494,43 @@ def test_a_late_cv29_file_restores_the_speed_table_rows_it_holds_and_nothing_els
     assert {record.cv: record for record in late.cvs}[29].value == 0
     assert writes(late) - writes(on_time) == set(SPEED_TABLE_CVS)
     assert writes(on_time) <= writes(late)
+
+
+def test_a_late_cv29_on_another_make_is_not_promised_a_restore_it_cannot_get(monkeypatch, tmp_path):
+    """CV8 = 162 answered in time, CV29 only on a pass - reachable on the PIKO,
+    whose CV29 needed three leading sessions in one backup. The warning said
+    restore "writes the speed-table rows back like any other row" once
+    `--allow-incomplete` is given. Restore is asked, and refuses: it runs on no
+    decoder that is not a ZIMO."""
+    other = 162
+    backup_tests._install(monkeypatch, _late(29, read_values={8: other}))
+    result, out = _run_json(tmp_path)
+    assert result.exit_code == DOMAIN_FAILURE_EXIT_CODE
+    document = read_backup(out)
+    assert document.incomplete_reasons == (CAVEAT_PLANNED_WITHOUT_CV29,)
+    assert document.decoder["manufacturer_id"] == other
+    (late,) = _warnings(result, LATE_ANSWER_EVENT)
+    assert "like any other row" not in late["message"]
+    assert "restore refuses this file" in late["message"]
+    assert "not a ZIMO" in late["message"]
+
+    gate = backup_tests._install(monkeypatch, GateStation(read_values={8: other}))
+    refused = _restore(out, "--allow-incomplete", "--dry-run")
+    report = backup_tests._stderr_envelope(refused)
+    assert report["code"] == "decoder_identity_mismatch", report
+    assert report["details"]["reason"] == REASON_IDENTITY_UNVERIFIABLE
+    assert gate.batch_calls == []
+
+
+def test_a_late_cv29_beside_a_cv8_that_never_answered_names_both_endings(monkeypatch, tmp_path):
+    """The make is unknown, so which of the two things restore does is too -
+    and the warning says both rather than picking the ZIMO one."""
+    backup_tests._install(monkeypatch, _late(29, read_errors={8: _no_ack(8)}))
+    result, _ = _run_json(tmp_path)
+    (late,) = _warnings(result, LATE_ANSWER_EVENT)
+    assert "CV8 did not answer" in late["message"]
+    assert "on a ZIMO" in late["message"]
+    assert "any other make" in late["message"]
 
 
 def test_restore_says_so_when_it_is_allowed_a_file_planned_without_cv29(monkeypatch, tmp_path):

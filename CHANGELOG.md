@@ -86,7 +86,9 @@ All notable changes to this project are documented in this file. The format foll
   - **`restore` and these files.** `restore` refuses a file planned without CV8 or CV29
     as incomplete (`restore_file_incomplete`, now with `details.reasons`; the same list
     is on `restore.file_incomplete`) unless `--allow-incomplete` is given. With it: a
-    late CV29's speed-table rows are written back like any other row; a late ZIMO CV8's
+    late CV29's speed-table rows are written back like any other row on a ZIMO, and on
+    any other make the file is refused regardless (the warning used to promise the ZIMO
+    ending to every decoder); a late ZIMO CV8's
     unnamed rows are written as ZIMO's CVs without `--include-sweep`, because restore
     goes by the decoder's live CV8 and not by a row's `source`; a late CV8 of any other
     make is refused regardless, as every decoder that is not a ZIMO is. The two backup
