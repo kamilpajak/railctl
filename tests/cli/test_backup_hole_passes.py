@@ -33,6 +33,7 @@ from railctl.cli.commands.backup import (
     HOLE_PASSES_MAX,
     HOLES_RETRIED_EVENT,
     LATE_ANSWER_EVENT,
+    PLAN_SINGLETON_READS,
     SINGLETON_READS,
     SINGLETON_RETRIED_EVENT,
     STOPPED_NOTHING_ANSWERED,
@@ -207,9 +208,7 @@ def test_a_cv_that_answers_on_the_first_extra_pass_is_filled_in(monkeypatch, tmp
 
 
 def test_the_default_number_of_passes_is_small_and_published():
-    """Two, so that an ordinary CV is asked as often as a leading one."""
     assert 1 <= HOLE_PASSES <= HOLE_PASSES_MAX
-    assert 1 + HOLE_PASSES == SINGLETON_READS
     assert BACKUP_RETRY_PASSES_OPT.default == HOLE_PASSES
     assert BACKUP_RETRY_PASSES_OPT in command_meta("backup").options
     # The values CHANGELOG and the help state, not only their relation.
@@ -700,6 +699,69 @@ def test_a_main_track_sweep_is_not_told_about_passes_it_will_not_get(monkeypatch
     assert "read again" not in envelope["message"]
 
 
+# -- the two leading reads the plan hangs on ----------------------------------------
+
+
+def test_the_plan_reads_get_a_larger_bound_than_the_selectors():
+    """In three backups of the decoder this exists for, CV8 was never
+    acknowledged in three sessions; the one time it then answered it was the
+    fourth read."""
+    assert PLAN_SINGLETON_READS > SINGLETON_READS
+    assert PLAN_SINGLETON_READS >= 4
+
+
+def test_cv8_answering_on_its_fourth_session_is_in_time_for_the_plan(monkeypatch, tmp_path):
+    """The bench case: three sessions were not enough. The fourth is still a
+    leading read, so the catalog is chosen WITH the value and nothing is late."""
+    fake = backup_tests._install(monkeypatch, HoleStation(singleton_script={8: _misses(8, 3)}))
+    result, out = _run_json(tmp_path)
+    assert result.exit_code == 0, result.stderr
+    assert [call["cv"] for call in fake.singleton_calls].count(8) == 4
+    assert _pass_batches(fake) == []
+    document = read_backup(out)
+    assert document.summary["complete"] is True
+    assert document.catalog["family"] != "unknown"
+    rows = {record.cv: record for record in document.cvs}
+    assert rows[250].source == "catalog"
+    assert _warnings(result, LATE_ANSWER_EVENT) == []
+    assert _warnings(result, "backup.vendor_catalog_withheld") == []
+    # Bounded and visible on the row, like every other repeated leading read.
+    (retried,) = _warnings(result, SINGLETON_RETRIED_EVENT)
+    assert retried["details"] == {"cv": 8, "attempts": 4, "answered": True}
+
+
+def test_cv29_answering_on_its_fourth_session_still_chooses_the_set(monkeypatch, tmp_path):
+    assert SPEED_TABLE_CVS
+    fake = backup_tests._install(monkeypatch, HoleStation(singleton_script={29: _misses(29, 3)}))
+    result, out = _run_json(tmp_path)
+    assert result.exit_code == 0, result.stderr
+    assert [call["cv"] for call in fake.singleton_calls].count(29) == 4
+    document = read_backup(out)
+    # CV29 = 0 on the fake: no speed table, and the plan knew it.
+    assert document.speed_table_included is False
+    assert not [record for record in document.cvs if record.cv in SPEED_TABLE_CVS]
+    assert _warnings(result, "backup.cv29_unknown") == []
+    assert _warnings(result, LATE_ANSWER_EVENT) == []
+
+
+@pytest.mark.parametrize("cv", [29, 8])
+def test_a_plan_read_that_never_answers_is_asked_a_bounded_number_of_times(
+    monkeypatch, tmp_path, cv
+):
+    fake = backup_tests._install(monkeypatch, HoleStation(read_errors={cv: _no_ack(cv)}))
+    result, _ = _run_json(tmp_path, "--retry-passes", "0")
+    assert result.exit_code == DOMAIN_FAILURE_EXIT_CODE
+    assert [call["cv"] for call in fake.singleton_calls].count(cv) == PLAN_SINGLETON_READS
+    (retried,) = _warnings(result, SINGLETON_RETRIED_EVENT)
+    assert retried["details"] == {"cv": cv, "attempts": PLAN_SINGLETON_READS, "answered": False}
+
+
+def test_the_selectors_keep_the_smaller_bound(monkeypatch, tmp_path):
+    fake = backup_tests._install(monkeypatch, HoleStation(read_errors={32: _no_ack(32)}))
+    _run_json(tmp_path, "--retry-passes", "0")
+    assert [call["cv"] for call in fake.singleton_calls].count(32) == SINGLETON_READS
+
+
 # -- a leading CV that answers late -------------------------------------------------
 
 
@@ -709,7 +771,7 @@ def test_cv8_answering_on_a_pass_is_recorded_and_the_names_are_not_redone(monkey
     back and rename half a file. The value is recorded and the warning says
     what was decided without it."""
     fake = backup_tests._install(
-        monkeypatch, HoleStation(singleton_script={8: _misses(8, SINGLETON_READS)})
+        monkeypatch, HoleStation(singleton_script={8: _misses(8, PLAN_SINGLETON_READS)})
     )
     result, out = _run_json(tmp_path)
     assert result.exit_code == 0, result.stderr
@@ -734,7 +796,9 @@ def test_cv8_answering_on_a_pass_is_recorded_and_the_names_are_not_redone(monkey
     assert "did not answer, so who made" not in withheld["message"]
     assert "later pass" in withheld["message"]
     (retried,) = _warnings(result, HOLES_RETRIED_EVENT)
-    assert retried["details"]["filled"] == [{"cv": 8, "pass": 1, "attempts": SINGLETON_READS + 1}]
+    assert retried["details"]["filled"] == [
+        {"cv": 8, "pass": 1, "attempts": PLAN_SINGLETON_READS + 1}
+    ]
     # Past tense: this sentence is published although the row was filled later.
     (singleton,) = _warnings(result, SINGLETON_RETRIED_EVENT)
     assert singleton["message"].endswith("was recorded as no_response")
@@ -752,14 +816,14 @@ def test_cv8_still_silent_after_the_passes_reads_as_it_did_before(monkeypatch, t
     assert _warnings(result, LATE_ANSWER_EVENT) == []
     (retried,) = _warnings(result, HOLES_RETRIED_EVENT)
     assert retried["details"]["unanswered"] == [
-        {"cv": 8, "attempts": SINGLETON_READS + HOLE_PASSES}
+        {"cv": 8, "attempts": PLAN_SINGLETON_READS + HOLE_PASSES}
     ]
 
 
 def test_cv29_answering_on_a_pass_leaves_the_speed_table_rows_in_the_file(monkeypatch, tmp_path):
     assert SPEED_TABLE_CVS
     fake = backup_tests._install(
-        monkeypatch, HoleStation(singleton_script={29: _misses(29, SINGLETON_READS)})
+        monkeypatch, HoleStation(singleton_script={29: _misses(29, PLAN_SINGLETON_READS)})
     )
     result, out = _run_json(tmp_path)
     assert result.exit_code == 0, result.stderr
@@ -778,7 +842,7 @@ def test_cv29_answering_on_a_pass_leaves_the_speed_table_rows_in_the_file(monkey
 
 def test_a_sweeps_late_cv29_decided_nothing_and_gets_no_such_warning(monkeypatch, tmp_path):
     backup_tests._install(
-        monkeypatch, HoleStation(singleton_script={29: _misses(29, SINGLETON_READS)})
+        monkeypatch, HoleStation(singleton_script={29: _misses(29, PLAN_SINGLETON_READS)})
     )
     result, _ = _run_json(tmp_path, "--all", "--yes")
     assert _rows(result)[29]["status"] == "ok"
@@ -1029,7 +1093,7 @@ def test_a_file_with_a_late_zimo_cv8_is_restorable_and_its_sweep_label_holds_not
     recorded unnamed are planned for writing WITHOUT --include-sweep, and the
     warnings say exactly that instead of promising the opposite."""
     backup_tests._install(
-        monkeypatch, HoleStation(singleton_script={8: _misses(8, SINGLETON_READS)})
+        monkeypatch, HoleStation(singleton_script={8: _misses(8, PLAN_SINGLETON_READS)})
     )
     result, out = _run_json(tmp_path)
     assert result.exit_code == 0, result.stderr
@@ -1071,7 +1135,7 @@ def test_a_file_with_a_late_cv8_of_another_make_has_its_zimo_rows_skipped_by_res
     other = 162
     backup_tests._install(
         monkeypatch,
-        HoleStation(read_values={8: other}, singleton_script={8: _misses(8, SINGLETON_READS)}),
+        HoleStation(read_values={8: other}, singleton_script={8: _misses(8, PLAN_SINGLETON_READS)}),
     )
     result, out = _run_json(tmp_path)
     assert result.exit_code == 0, result.stderr

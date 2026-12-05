@@ -25,7 +25,7 @@ from typer.testing import CliRunner
 
 from railctl.backup import read_backup
 from railctl.catalog import curated_cvs, load_catalog
-from railctl.cli.commands.backup import HOLE_PASSES, SINGLETON_READS
+from railctl.cli.commands.backup import HOLE_PASSES, PLAN_SINGLETON_READS, SINGLETON_READS
 from railctl.cli.main import app
 from railctl.errors import (
     NO_ACK_SOURCE_STATION,
@@ -132,10 +132,12 @@ def test_the_retry_is_bounded(monkeypatch, tmp_path):
         monkeypatch, backup_tests.FakeBackupStation(read_errors={8: _no_ack(8)})
     )
     result, _ = _run_json(tmp_path)
-    assert _singleton_cvs(fake).count(8) == SINGLETON_READS
+    # CV8 is one of the two reads the plan hangs on, and has the larger bound.
+    assert _singleton_cvs(fake).count(8) == PLAN_SINGLETON_READS
     assert 2 <= SINGLETON_READS <= 4
+    assert SINGLETON_READS < PLAN_SINGLETON_READS <= 8
     (retried,) = _warnings(result, RETRIED)
-    assert retried["details"] == {"cv": 8, "attempts": SINGLETON_READS, "answered": False}
+    assert retried["details"] == {"cv": 8, "attempts": PLAN_SINGLETON_READS, "answered": False}
 
 
 def test_the_count_adds_the_sessions_the_programmer_already_ran(monkeypatch, tmp_path):
@@ -223,7 +225,7 @@ def test_the_human_row_of_a_cv_that_never_answered_carries_the_count_too(monkeyp
     (line,) = [line for line in result.stdout.splitlines() if line.startswith("CV8 ")]
     assert ": no_response (" in line
     # Its own retries, then one more read on each extra pass over the holes.
-    assert line.endswith(f"[{SINGLETON_READS + HOLE_PASSES} attempts]")
+    assert line.endswith(f"[{PLAN_SINGLETON_READS + HOLE_PASSES} attempts]")
 
 
 # -- what is still an abort -----------------------------------------------------

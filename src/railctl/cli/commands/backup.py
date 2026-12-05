@@ -307,6 +307,27 @@ NEUTRAL_PAGES: Final[frozenset[CvPage]] = frozenset({(0, 0), (0, 1)})
 #: a minute rather than hanging a backup on a decoder that will never answer.
 SINGLETON_READS: Final[int] = 3
 
+#: The same bound for the two leading reads the PLAN hangs on: CV29 (which
+#: curated set) and CV8 (which catalog, which names). Larger than
+#: `SINGLETON_READS` because a late answer to either cannot be applied - the
+#: set is planned and the rows are named by then, and a value that arrives on
+#: an extra pass ends the run incomplete (`_planning_caveats`) - and because
+#: each is one CV, so the bound costs one more session per silent ask and
+#: nothing when the read answers.
+#:
+#: What was measured, on one decoder on one bench (docs/probe-results.md, "A
+#: backup with extra passes read all 80"): in three backups of the PIKO 52388,
+#: CV8 was never acknowledged in its three sessions; the one time it was then
+#: seen to answer, it was its fourth read. CV29 answered on its third session
+#: once. Three unanswered CV8 sessions took 18.2 s in that run, so a CV8 that
+#: stays silent to this bound costs about 36 s where it cost about 18.
+#:
+#: Six is the fourth read with a margin, and the margin is a choice: nothing
+#: measured says how many sessions CV8 needs, only that three were not enough
+#: three times out of three. It is also as many reads as an ordinary CV gets
+#: at the most `--retry-passes` accepts.
+PLAN_SINGLETON_READS: Final[int] = 6
+
 #: How many extra passes a backup makes over the CVs that ended `no_response`
 #: for want of an acknowledgement, re-reading only those (`--retry-passes`).
 #:
@@ -971,12 +992,14 @@ class _Collection:
         # run exists not to make.
         if selector_31.value is not None and selector_32.value is not None:
             self._adopt_page((selector_31.value, selector_32.value))
-        config_29 = self._leading_read(29)
+        # The two reads the plan hangs on get the larger bound: once the set is
+        # planned and the rows are named, a late answer can only be recorded.
+        config_29 = self._leading_read(29, asks=PLAN_SINGLETON_READS)
         # CV8 before the plan, because the plan depends on it: ZIMO's catalog
         # is ZIMO's meaning of those CV numbers and nobody else's. Any failure
         # of it is a hole in the decoder block, never an abort - exactly as it
         # was when CV8 rode in the identity batch.
-        manufacturer = self._leading_read(MANUFACTURER_CV, soft=True)
+        manufacturer = self._leading_read(MANUFACTURER_CV, soft=True, asks=PLAN_SINGLETON_READS)
         self._adopt_manufacturer(manufacturer)
         planned = self._planned_cvs(config_29.value)
         self.planned = tuple(planned)
@@ -1569,8 +1592,12 @@ class _Collection:
     def name_for(self, cv: int) -> str:
         return self.name_source(cv)[0]
 
-    def _leading_read(self, cv: int, *, soft: bool = False) -> _LeadingRead:
-        """One of CV31, CV32, CV29 and CV8, asked up to `SINGLETON_READS` times.
+    def _leading_read(
+        self, cv: int, *, soft: bool = False, asks: int = SINGLETON_READS
+    ) -> _LeadingRead:
+        """One of CV31, CV32, CV29 and CV8, asked up to `asks` times:
+        `SINGLETON_READS` for the selectors, `PLAN_SINGLETON_READS` for the
+        two the plan hangs on.
 
         Only a missing acknowledgement is asked again, and only in service
         mode: that is the failure measured to come and go on this station
@@ -1585,7 +1612,7 @@ class _Collection:
         one CV, and stop the run with the same placement guidance `cv read`
         attaches. `soft` is CV8's rule, where any failure is a hole.
         """
-        asks = SINGLETON_READS if self.mode is ProgMode.SERVICE else 1
+        asks = asks if self.mode is ProgMode.SERVICE else 1
         sessions = 0
         read: _LeadingRead | None = None
         asked = 0
