@@ -10,6 +10,13 @@ ahead of the plan because the plan depends on it: the catalog is ZIMO's, and
 on a decoder of another make (CV8 not 145) only its NMRA-standard entries are
 read and named - see `_Collection._adopt_manufacturer` for the three cases.
 
+After that collection come the extra passes (`_Collection._retry_holes`): on
+the programming track, the CVs that ended `no_response` because no
+acknowledgement came are read again, and only those, at most
+`--retry-passes` times (`HOLE_PASSES`). A pass can turn a hole into a value
+and nothing else; a CV that never acknowledges is a hole afterwards exactly
+as before.
+
 `--all` (M11) changes exactly one thing about that: the planned list is every
 CV inside `_sweep.sweep_bound` instead of the 80 the catalog names, so a
 decoder's undocumented settings land in the file too. Everything else holds -
@@ -45,7 +52,13 @@ NDJSON is this command's streaming mode and bypasses `run()` the same way
 `summary` line as the LAST line even on error and on Ctrl-C - once the
 station is open, no ending may leave the stream without one.
 
-The one stream shape that surprises: `start` carries the planned total, which
+A `cv` line is normally one per planned CV. An extra pass adds more: every
+re-read is a further `cv` line for a CV already reported, carrying `pass`
+(which pass, from 1) and `attempts`. A consumer reading in order keeps the
+LAST `cv` line of each CV - that is the row the file holds - and the lines
+without `pass` are still exactly `start.total` of them.
+
+The other stream shape that surprises: `start` carries the planned total, which
 is not known until CV29 has been read, so a failure BEFORE that point (the
 index-page refusal, a silent CV29) produces a stream whose only line is the
 summary. A consumer must therefore key on `type`, never on line position.
@@ -60,7 +73,7 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, NoReturn, TextIO
+from typing import TYPE_CHECKING, Final, NamedTuple, NoReturn, TextIO
 
 import typer
 
@@ -94,10 +107,14 @@ from railctl.cli._errors import OutputContext, leave, report_for, run, usage_rep
 from railctl.cli._meta import (
     BACKUP_ALL_OPT,
     BACKUP_FORCE_OPT,
+    BACKUP_HOLES_RETRIED_EVENT,
     BACKUP_MODE_OPT,
     BACKUP_NOTE_OPT,
     BACKUP_OUT_OPT,
     BACKUP_PAGE_OPT,
+    BACKUP_RETRY_PASSES_DEFAULT,
+    BACKUP_RETRY_PASSES_MAX,
+    BACKUP_RETRY_PASSES_OPT,
     command_meta,
     global_option,
     help_epilog,
@@ -145,7 +162,14 @@ from railctl.errors import (
     exit_code_for,
 )
 from railctl.exit_codes import USAGE_EXIT_CODE
-from railctl.station import CvPage, CvReadOutcome, CvResult, CvSpec, ProgMode
+from railctl.station import (
+    PAGE_SELECTOR_CVS,
+    CvPage,
+    CvReadOutcome,
+    CvResult,
+    CvSpec,
+    ProgMode,
+)
 from railctl.station.types import INDEXED_CV_RANGE
 from railctl.xbus.cv import MAX_CV_DIRECT, MAX_CV_EXT, MAX_CV_Z21
 
@@ -281,11 +305,61 @@ NEUTRAL_PAGES: Final[frozenset[CvPage]] = frozenset({(0, 0), (0, 1)})
 #: a minute rather than hanging a backup on a decoder that will never answer.
 SINGLETON_READS: Final[int] = 3
 
+#: How many extra passes a backup makes over the CVs that ended `no_response`
+#: for want of an acknowledgement, re-reading only those (`--retry-passes`).
+#:
+#: Two, from the one rate that was measured: the decoder this exists for
+#: acknowledges about half its service-mode reads, at random - two backups a
+#: day apart had 13 and 14 holes out of 80, a different set each time, and the
+#: 58 CVs read in both agreed (docs/probe-results.md, "A second decoder reads
+#: half the time, in the vendor's own tool too"). At one in two, 14 holes are
+#: about 7 after one pass and 3 or 4 after two, and two passes make an ordinary
+#: CV asked exactly as often as a leading one (`SINGLETON_READS`). A third
+#: would fill one or two more; that is what the option is for.
+#:
+#: What it costs is bounded by the holes, not by the set. A pass reads each
+#: remaining hole once, `SERVICE_BATCH_SIZE` to a session, so it is one read
+#: per hole plus one session gap per group: at the rates measured on this
+#: bench (1.86 s per CV inside a group, a 3.0 s gap) the 14 + 7 re-reads above
+#: are about 50 s on top of a backup measured at about three. A CV that never
+#: acknowledges (CV100 on the reference ZIMO, "CV100 does not acknowledge,
+#: reproducibly") costs one read and one gap per pass - about 10 s for the two
+#: - and is a hole afterwards exactly as before: the passes cannot tell it
+#: from a flaky read, so they stop at the bound instead of pretending to.
+#: Those rates were measured on reads that answered; how long an unanswered
+#: one takes inside a group was not timed separately.
+HOLE_PASSES: Final[int] = BACKUP_RETRY_PASSES_DEFAULT
+
+#: The most `--retry-passes` accepts. Five passes are six asks, and a CV that
+#: answers half the time misses six in a row once in 64: past that a silent CV
+#: is far more likely one that never acknowledges than one still owed a
+#: chance, and every further pass only buys the same answer for more time.
+HOLE_PASSES_MAX: Final[int] = BACKUP_RETRY_PASSES_MAX
+
 #: The warnings (and ndjson `event` names) a softened leading read produces.
 #: Stable: a caller routes on these.
 SINGLETON_RETRIED_EVENT: Final[str] = "backup.singleton_retried"
 PAGE_UNKNOWN_EVENT: Final[str] = "backup.index_page_unknown"
 CV29_UNKNOWN_EVENT: Final[str] = "backup.cv29_unknown"
+
+#: The one warning that summarises the extra passes: how many ran, which CVs
+#: they filled, which stayed holes. Stable, like the three above.
+HOLES_RETRIED_EVENT: Final[str] = BACKUP_HOLES_RETRIED_EVENT
+
+#: Said when CV29 or CV8 answered only on an extra pass. The value is recorded;
+#: what the run had already decided without it is NOT decided again, and this
+#: is the warning that says so.
+LATE_ANSWER_EVENT: Final[str] = "backup.late_answer_not_applied"
+
+#: `details.stopped` of `HOLES_RETRIED_EVENT` when a pass came back with CVs
+#: nothing was sent for and no error of its own to blame - a session that
+#: would not close, which the station layer reports as an event, not on a CV.
+_STOPPED_NOT_ATTEMPTED: Final[str] = "not_attempted"
+
+#: The two leading CVs an extra pass may fill, and the name of the decision
+#: each one had driven (`details.answers[].decided` of `LATE_ANSWER_EVENT`).
+#: CV31 and CV32 are deliberately not here - see `_Collection._retry_holes`.
+_LATE_DECISIONS: Final[dict[int, str]] = {29: "speed_table", MANUFACTURER_CV: "catalog"}
 
 #: The row detail of an indexed CV a run did not read because it could not say
 #: which register that number names.
@@ -345,6 +419,7 @@ _NOTE_OPT = typer_option(BACKUP_NOTE_OPT)
 _FORCE_OPT = typer_option(BACKUP_FORCE_OPT)
 _MODE_OPT = typer_option(BACKUP_MODE_OPT)
 _PAGE_OPT = typer_option(BACKUP_PAGE_OPT)
+_RETRY_PASSES_OPT = typer_option(BACKUP_RETRY_PASSES_OPT)
 
 
 def utc_timestamp() -> str:
@@ -527,7 +602,16 @@ def _bound_detail(cv: int, mode: ProgMode, capabilities: Capabilities) -> str:
 class _Plan:
     """Everything decided BEFORE the station opens - a refusal here costs no port."""
 
-    __slots__ = ("address", "argv", "declared_page", "mode_word", "note", "path", "set_name")
+    __slots__ = (
+        "address",
+        "argv",
+        "declared_page",
+        "hole_passes",
+        "mode_word",
+        "note",
+        "path",
+        "set_name",
+    )
 
     def __init__(
         self,
@@ -539,7 +623,10 @@ class _Plan:
         note: str | None,
         set_name: str,
         argv: list[str],
+        hole_passes: int = HOLE_PASSES,
     ) -> None:
+        #: `--retry-passes`, already checked against its bound.
+        self.hole_passes = hole_passes
         self.mode_word = mode_word
         self.declared_page = declared_page
         self.address = address
@@ -567,6 +654,7 @@ def _typed_argv(
     mode_word: str,
     page_token: str | None,
     typed_globals: list[str],
+    retry_passes: int = HOLE_PASSES,
 ) -> list[str]:
     """The invocation as typed, rebuilt as an argv array a suggestion can
     extend: `--address` and backup's own options first (in the order
@@ -594,6 +682,10 @@ def _typed_argv(
         argv += ["--mode", mode_word]
     if page_token is not None:
         argv += ["--page", page_token]
+    # Carried like `--mode`: only when it is not the default, which is the
+    # one case where leaving it out changes what the suggested command does.
+    if retry_passes != HOLE_PASSES:
+        argv += [BACKUP_RETRY_PASSES_OPT.name, str(retry_passes)]
     return argv + typed_globals
 
 
@@ -607,6 +699,7 @@ def plan_backup(
     sweep: bool,
     force: bool,
     typed_globals: list[str],
+    retry_passes: int = HOLE_PASSES,
 ) -> _Plan:
     """Validate the invocation and resolve the target path, station untouched.
 
@@ -622,6 +715,32 @@ def plan_backup(
     declared_page = parse_page(page_token, argv_hint=prefix)
     address = require_address(settings, argv_hint=prefix)
     set_name = SWEEP_SET_NAME if sweep else SET_NAME
+    if not 0 <= retry_passes <= HOLE_PASSES_MAX:
+        # The suggestion is the same invocation at the default: `_typed_argv`
+        # leaves the flag out when it is not given a value to carry.
+        raise UsageProblem(
+            f"{BACKUP_RETRY_PASSES_OPT.name} must be between 0 and {HOLE_PASSES_MAX}, got "
+            f"{retry_passes}; 0 turns the extra passes off, and the bound is what keeps a "
+            f"CV that never acknowledges from being asked without end",
+            suggestions=[
+                _typed_argv(
+                    address,
+                    out=out,
+                    note=note,
+                    sweep=sweep,
+                    force=force,
+                    mode_word=mode_word,
+                    page_token=page_token,
+                    typed_globals=typed_globals,
+                )
+            ],
+            details={
+                "reason": "retry_passes_out_of_range",
+                "retry_passes": retry_passes,
+                "minimum": 0,
+                "maximum": HOLE_PASSES_MAX,
+            },
+        )
     argv = _typed_argv(
         address,
         out=out,
@@ -631,6 +750,7 @@ def plan_backup(
         mode_word=mode_word,
         page_token=page_token,
         typed_globals=typed_globals,
+        retry_passes=retry_passes,
     )
     path = backup_path(address, set_name, out)
     # `not force` guards this branch, so `argv` cannot already carry the flag
@@ -650,6 +770,7 @@ def plan_backup(
         note=note,
         set_name=set_name,
         argv=argv,
+        hole_passes=retry_passes,
     )
 
 
@@ -688,6 +809,15 @@ class _Context:
             "service_ext_cv": caps.service_ext_cv,
             "z21_cv_opcodes": caps.z21_cv_opcodes,
         }
+
+
+class _Fill(NamedTuple):
+    """One hole an extra pass filled: the CV, the pass (from 1) and the read
+    attempts then standing behind the row. Sorts by CV."""
+
+    cv: int
+    number: int
+    attempts: int
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -748,8 +878,17 @@ class _Collection:
         on_start: Callable[[int, ProgMode], None] | None = None,
         on_cv: Callable[[CvRecord, CvResult | None], None] | None = None,
         on_notice: Callable[[str, dict[str, object]], None] | None = None,
+        hole_passes: int = HOLE_PASSES,
     ) -> None:
         self._station = station
+        #: The bound on the extra passes; 0 makes none.
+        self._hole_passes = hole_passes
+        #: The CVs whose row is `no_response` BECAUSE no acknowledgement came -
+        #: the only rows an extra pass may ask about again. A row that is
+        #: `no_response` for total silence is not in here, nor is anything
+        #: refused, failed or skipped. Kept as its own set because the row
+        #: holds the station's text, not the class of what it raised.
+        self._unacknowledged: set[int] = set()
         #: Told about each notice as it is decided - the ndjson `event` line.
         self._on_notice = on_notice
         #: Every notice so far, in order, for the envelope a buffered run
@@ -862,6 +1001,260 @@ class _Collection:
         remaining = [cv for cv in planned if cv not in self.records]
         self._batch([cv for cv in IDENTITY_CVS if cv in remaining])
         self._batch([cv for cv in remaining if cv not in IDENTITY_CVS])
+        self._retry_holes()
+
+    def _retry_holes(self) -> None:
+        """The extra passes: read again what was not acknowledged, and only that.
+
+        Bounded by `--retry-passes`, and over as soon as no hole is left. Each
+        pass hands its CVs to `cv_read_many`, the same call the collection
+        makes, so they share service sessions `SERVICE_BATCH_SIZE` at a time
+        and the session gap is waited out by the programmer - never one
+        session per CV.
+
+        Programming track only. POM makes its own attempts inside every read
+        (`Timing.pom_read_attempts`), each silent one costing seconds, and the
+        failure this answers - an acknowledgement that comes about half the
+        time - was measured in service mode; stacking passes on POM would
+        multiply a timeout nobody measured a remedy for. The same rule the
+        leading reads follow.
+
+        What a pass may do to a row is one thing: turn `no_response` into
+        `ok`. A re-read that is again not acknowledged leaves the row a hole
+        with one more attempt on it. Anything else it meets - a short circuit,
+        a busy station, a refusal - is about the bench and not about one CV:
+        the row stays as the collection left it, no further pass is made, and
+        the summary names the failure (`details.failed`, `details.stopped`).
+        The file was already collected by then, and a failed EXTRA read must
+        not be what costs the operator the file.
+
+        CV31 and CV32 are left out. `cv_read_many` refuses them in a payload,
+        so each would be a session of its own; and their late answer could
+        change nothing but the label: the page was recorded unknown and the
+        indexed CVs skipped, and filling the selector's row would turn that
+        file "complete" with those CVs still unread. They keep their own
+        `SINGLETON_READS` and stay holes, so the run stays incomplete.
+
+        CV29 and CV8 do get their chance, and when one answers late the value
+        is RECORDED and nothing is re-planned - see `_note_late_answers`.
+        """
+        if self.mode is not ProgMode.SERVICE or self._hole_passes <= 0:
+            return
+        pending = sorted(cv for cv in self._unacknowledged if cv not in PAGE_SELECTOR_CVS)
+        if not pending:
+            return
+        retried = list(pending)
+        filled: list[_Fill] = []
+        failed: list[tuple[int, str]] = []
+        stopped: str | None = None
+        passes = 0
+        try:
+            while pending and passes < self._hole_passes and stopped is None:
+                passes += 1
+                pending, stopped = self._hole_pass(passes, pending, filled, failed)
+        except KeyboardInterrupt:
+            stopped = AbortedError.code
+            raise
+        finally:
+            # In a `finally` so an interrupted pass is still accounted for: the
+            # rows it filled are in the partial file, and the envelope of the
+            # abort carries this beside them.
+            self._note_late_answers(filled)
+            self._note_holes_retried(
+                passes, retried=retried, filled=filled, failed=failed, stopped=stopped
+            )
+
+    def _hole_pass(
+        self,
+        number: int,
+        cvs: list[int],
+        filled: list[_Fill],
+        failed: list[tuple[int, str]],
+    ) -> tuple[list[int], str | None]:
+        """One pass over `cvs`. Returns the CVs still owed a read and, when the
+        pass met something other than a missing acknowledgement, its code."""
+        still: list[int] = []
+        stopped: str | None = None
+        unreached = False
+
+        def take(outcome: CvReadOutcome) -> None:
+            nonlocal stopped, unreached
+            cv = outcome.spec.cv
+            if outcome.result is not None:
+                attempts = self._supersede(cv, number, result=outcome.result)
+                filled.append(_Fill(cv=cv, number=number, attempts=attempts))
+            elif outcome.error is None:
+                # Never sent: the batch ended ahead of it. Not a second
+                # silence, so the row and its count are left alone.
+                unreached = True
+            elif isinstance(outcome.error, DecoderNoAckError):
+                self._supersede(cv, number, error=outcome.error)
+                still.append(cv)
+            else:
+                code = type(outcome.error).code
+                failed.append((cv, code))
+                stopped = stopped or code
+
+        seen: set[int] = set()
+
+        def progress(update: tuple[int, int, CvReadOutcome]) -> None:
+            seen.add(update[2].spec.cv)
+            take(update[2])
+
+        specs = [CvSpec(cv=cv, name=self.records[cv].name) for cv in cvs]
+        try:
+            outcomes = self._station.cv_read_many(
+                specs, address=self._read_address, mode=self.mode, on_progress=progress
+            )
+        except RailctlError as exc:
+            return still, type(exc).code
+        for outcome in outcomes:
+            if outcome.spec.cv not in seen:
+                take(outcome)
+        if unreached and stopped is None:
+            stopped = _STOPPED_NOT_ATTEMPTED
+        return still, stopped
+
+    def _supersede(
+        self,
+        cv: int,
+        number: int,
+        *,
+        result: CvResult | None = None,
+        error: RailctlError | None = None,
+    ) -> int:
+        """Replace one hole's row with what pass `number` found for it, and
+        return the attempts now standing behind it.
+
+        Name and source are the row's own: they were decided when it was first
+        recorded and a pass decides nothing. `attempts` is every read known to
+        stand behind the row, the first one and the station layer's own
+        repeats included - the same count the leading rows carry.
+        """
+        old = self.records[cv]
+        before = old.attempts if isinstance(old.attempts, int) else 1
+        if result is not None:
+            attempts = before + 1
+            self._unacknowledged.discard(cv)
+            record = dataclasses.replace(
+                old,
+                status=ReadStatus.OK,
+                value=result.value,
+                detail=None,
+                attempts=attempts,
+                retry_pass=number,
+            )
+        else:
+            attempts = before + (1 if error is None else _sessions_behind(error))
+            record = dataclasses.replace(old, attempts=attempts, retry_pass=number)
+        self._record(record, result)
+        return attempts
+
+    def _note_late_answers(self, filled: list[_Fill]) -> None:
+        """Say what a late CV29 or CV8 did NOT change.
+
+        The choice was between applying a late answer and recording it, and it
+        is recorded. Applying it means re-planning a backup that has already
+        run: a late CV8 would rename rows already written to the stream and,
+        for another make, un-read CVs that were read; a late CV29 would drop
+        speed-table rows already in the file. Half of that cannot be done at
+        all and the rest would leave a file no single rule describes. So the
+        row gets its value, every decision stays as it was taken, and this
+        warning names each one - the remedy, a second backup, is cheap and
+        yields a file planned WITH the value.
+
+        One thing does follow the row, because it is a statement of what was
+        read and not a plan: the `decoder` block is built from the rows when
+        the document is assembled, so a late CV8 is in it.
+        """
+        answers: list[dict[str, object]] = []
+        parts: list[str] = []
+        for fill in filled:
+            cv = fill.cv
+            decided = _LATE_DECISIONS.get(cv)
+            if decided is None:
+                continue
+            value = self.records[cv].value
+            if cv == MANUFACTURER_CV:
+                parts.append(
+                    f"CV{cv} = {value} answered on pass {fill.number}, after the rows had "
+                    f"been named for a decoder of unknown make: the names and sources stay "
+                    f'as they are and catalog.family stays "unknown", while the decoder '
+                    f"block, which is built from the rows, does carry the value"
+                )
+            elif self._sweep_to is None:
+                parts.append(
+                    f"CV{cv} = {value} answered on pass {fill.number}, after the "
+                    f"speed-table CVs had been read without it: they stay in the file and "
+                    f"speed_table_included stays true, and CV{cv} now says whether the "
+                    f"decoder has the table selected"
+                )
+            else:
+                # A sweep reads its whole range whatever CV29 says: nothing
+                # hung on it, so there is no decision to report.
+                continue
+            answers.append({"cv": cv, "value": value, "pass": fill.number, "decided": decided})
+        if not answers:
+            return
+        self._notice(
+            LATE_ANSWER_EVENT,
+            "; ".join(parts) + ". Nothing already decided was decided again - back the "
+            "decoder up again for a file planned with the value",
+            {"answers": answers},
+        )
+
+    def _note_holes_retried(
+        self,
+        passes: int,
+        *,
+        retried: list[int],
+        filled: list[_Fill],
+        failed: list[tuple[int, str]],
+        stopped: str | None,
+    ) -> None:
+        # In CV order, like every other list here: one pass fills in that
+        # order already, but two passes interleave.
+        filled = sorted(filled)
+        got = [fill.cv for fill in filled]
+        missed = [cv for cv in retried if cv not in got]
+        details: dict[str, object] = {
+            "passes": passes,
+            "max_passes": self._hole_passes,
+            "retried": retried,
+            "filled": [
+                {"cv": fill.cv, "pass": fill.number, "attempts": fill.attempts} for fill in filled
+            ],
+            "unanswered": [{"cv": cv, "attempts": self.records[cv].attempts or 1} for cv in missed],
+        }
+        if failed:
+            details["failed"] = [{"cv": cv, "code": code} for cv, code in failed]
+        if stopped is not None:
+            details["stopped"] = stopped
+
+        def listed(cvs: list[int]) -> str:
+            text = ", ".join(f"CV{cv}" for cv in cvs[:INCOMPLETE_LIST_MAX])
+            if len(cvs) > INCOMPLETE_LIST_MAX:
+                text += f" and {len(cvs) - INCOMPLETE_LIST_MAX} more"
+            return text
+
+        message = (
+            f"{len(retried)} {'CV was' if len(retried) == 1 else 'CVs were'} not acknowledged "
+            f"and read again, sharing service sessions as the first reads did, in {passes} extra "
+            f"{'pass' if passes == 1 else 'passes'} of at most {self._hole_passes}: "
+        )
+        message += f"{len(got)} answered ({listed(got)})" if got else "none answered"
+        if missed:
+            message += (
+                f", and {len(missed)} still did not ({listed(missed)}) and stay no_response "
+                f"- a CV that never acknowledges a read looks exactly like this, so they are "
+                f"unknown, not absent"
+            )
+        if stopped is not None:
+            message += (
+                f". The passes ended early ({stopped}); the rows are as the last completed "
+                f"read left them"
+            )
+        self._notice(HOLES_RETRIED_EVENT, message, details)
 
     def _adopt_page(self, page: CvPage) -> None:
         if page not in NEUTRAL_PAGES and self._declared_page is None:
@@ -1003,6 +1396,19 @@ class _Collection:
             return tuple(cv for cv in self.planned if cv in zimo_only)
         return tuple(sorted(zimo_only))
 
+    @property
+    def late_manufacturer_id(self) -> int | None:
+        """CV8's value when it answered only on an extra pass, else `None`.
+
+        `manufacturer_id` is what the run DECIDED with and stays `None` then;
+        this is what the row holds. Two fields because they are two facts: the
+        names in the file follow the first, the decoder block the second.
+        """
+        if self.manufacturer_id is not None:
+            return None
+        record = self.records.get(MANUFACTURER_CV)
+        return None if record is None else record.value
+
     def name_source(self, cv: int) -> tuple[str, str]:
         """The `name` and `source` one CV's row carries.
 
@@ -1071,7 +1477,9 @@ class _Collection:
             if read.result is not None:
                 ending = "it answered on the last one"
             elif isinstance(read.error, DecoderNoAckError):
-                ending = "it never answered, and is recorded as no_response"
+                # Past tense on purpose: an extra pass may still fill this row,
+                # and the sentence is published either way.
+                ending = "it never answered in them, and was recorded as no_response"
             else:
                 ending = "the last read failed for a different reason, and the row records it"
             self._note_retried(cv, read.sessions, answered=read.result is not None, ending=ending)
@@ -1095,6 +1503,8 @@ class _Collection:
         record = record_for(outcome, source=source)
         if read.sessions > 1:
             record = dataclasses.replace(record, attempts=read.sessions)
+        if isinstance(read.error, DecoderNoAckError):
+            self._unacknowledged.add(read.cv)
         self._record(record, read.result)
 
     def _record(self, record: CvRecord, result: CvResult | None) -> None:
@@ -1110,6 +1520,8 @@ class _Collection:
         specs = [CvSpec(cv=cv, name=named[cv][0]) for cv in cvs]
 
         def record(outcome: CvReadOutcome) -> None:
+            if isinstance(outcome.error, DecoderNoAckError):
+                self._unacknowledged.add(outcome.spec.cv)
             self._record(record_for(outcome, source=named[outcome.spec.cv][1]), outcome.result)
 
         def progress(update: tuple[int, int, CvReadOutcome]) -> None:
@@ -1262,6 +1674,7 @@ class _BackupRun:
             on_start=self._on_start,
             on_cv=self._cv_callback(),
             on_notice=self._on_notice,
+            hole_passes=plan.hole_passes,
         )
         self.collection = collection
         try:
@@ -1290,7 +1703,7 @@ class _BackupRun:
         bound = sweep_bound(mode, station.capabilities)
         if bound > HIGHEST_EXERCISED_CV:
             self._warn_unexercised(bound, output)
-        self._confirm_sweep(bound, output)
+        self._confirm_sweep(bound, output, mode)
         self._reporter = _SweepReporter(
             bound,
             stderr=output.stderr,
@@ -1315,7 +1728,7 @@ class _BackupRun:
         if self._on_event is not None:
             self._on_event(_SWEEP_UNEXERCISED_EVENT, dict(details))
 
-    def _confirm_sweep(self, bound: int, output: OutputContext) -> None:
+    def _confirm_sweep(self, bound: int, output: OutputContext, mode: ProgMode) -> None:
         """Ask before a long sweep (design L6). `confirm` returns at once with
         `--yes`, and raises rather than blocking when stdin is not a
         terminal, so this never hangs a scripted run."""
@@ -1327,11 +1740,30 @@ class _BackupRun:
             f"{format_duration(seconds)} at the measured {SWEEP_SECONDS_PER_CV} s per CV "
             f"(docs/probe-results.md, 2026-08-19). Nothing is written to the decoder, and "
             f"the run normally ends incomplete because most CV numbers answer nothing. "
-            f"Proceed",
+            f"{self._passes_note(mode)}Proceed",
             settings=self._settings,
             stdin=sys.stdin,
             stderr=output.stderr,
             retry_argv=self.plan.argv,
+        )
+
+    def _passes_note(self, mode: ProgMode) -> str:
+        """What the extra passes can do to the estimate just quoted.
+
+        The estimate is for one read of every CV. A CV that is not
+        acknowledged is read again on each pass, so a decoder that leaves most
+        of the range unanswered takes up to that many times longer - and the
+        operator is agreeing to a duration, so the question says it. Empty
+        when no pass will run: the main track, or `--retry-passes 0`.
+        """
+        passes = self.plan.hole_passes
+        if mode is not ProgMode.SERVICE or passes <= 0:
+            return ""
+        return (
+            f"A CV that is not acknowledged is read again, up to {passes} more "
+            f"{'time' if passes == 1 else 'times'}, so the more CVs stay silent the longer "
+            f"this takes - at most {passes + 1} times the estimate; "
+            f"{BACKUP_RETRY_PASSES_OPT.name} 0 turns that off. "
         )
 
     def _cv_callback(self) -> Callable[[CvRecord, CvResult | None], None] | None:
@@ -1347,7 +1779,10 @@ class _BackupRun:
         def report(record: CvRecord, result: CvResult | None) -> None:
             if inner is not None:
                 inner(record, result)
-            reporter.observed()
+            # A re-read is a second report of a CV already counted: counting
+            # it again would run the progress past its own total.
+            if record.retry_pass is None:
+                reporter.observed()
 
         return report
 
@@ -1516,6 +1951,19 @@ def zimo_withheld_report(collection: _Collection) -> tuple[str, dict[str, object
         "profile": profile_id(manufacturer),
         "cvs": list(withheld),
     }
+    late = collection.late_manufacturer_id
+    if manufacturer is None and late is not None:
+        # CV8 DID answer, on an extra pass, after the rows were named. Saying
+        # "CV8 did not answer" here would contradict the row beside it.
+        details["late_manufacturer_id"] = late
+        return (
+            f"CV8 answered only on a later pass over the unacknowledged CVs (it reads "
+            f"{late}), after this run had named its rows for a decoder of unknown make. "
+            f"ZIMO's catalog names were not applied and are not applied now: {listed} are "
+            f"recorded unnamed (source sweep); back it up again for a file named for this "
+            f"decoder",
+            details,
+        )
     if manufacturer is None:
         return (
             f"CV8 did not answer, so who made this decoder is unknown - not ZIMO and not "
@@ -1554,6 +2002,7 @@ def _work(
     sweep: bool,
     force: bool,
     typed_globals: list[str],
+    retry_passes: int,
 ) -> CommandResult:
     plan = plan_backup(
         settings,
@@ -1564,6 +2013,7 @@ def _work(
         sweep=sweep,
         force=force,
         typed_globals=typed_globals,
+        retry_passes=retry_passes,
     )
     catalog = load_catalog()
     events = StationEventLog()
@@ -1674,6 +2124,7 @@ def _refuse_stdout_stream(
     mode_word: str,
     page_token: str | None,
     typed_globals: list[str],
+    retry_passes: int,
 ) -> NoReturn:
     """`--format ndjson` + `--out -`: the stream owns stdout, so the document
     would be produced NOWHERE. Refused at the top of the ndjson path, before
@@ -1690,6 +2141,7 @@ def _refuse_stdout_stream(
         mode_word=mode_word,
         page_token=page_token,
         typed_globals=typed_globals,
+        retry_passes=retry_passes,
     )
     keep_stdout = _typed_argv(
         address,
@@ -1700,6 +2152,7 @@ def _refuse_stdout_stream(
         mode_word=mode_word,
         page_token=page_token,
         typed_globals=_json_format_globals(typed_globals),
+        retry_passes=retry_passes,
     )
     raise UsageProblem(
         "--format ndjson streams events to stdout and --out - writes the document there "
@@ -1721,6 +2174,7 @@ def _run_ndjson(
     sweep: bool,
     force: bool,
     typed_globals: list[str],
+    retry_passes: int,
 ) -> NoReturn:
     """The streaming path, bypassing `run()` exactly as `monitor` does: once
     the station is open, EVERY ending - success, a hole, an error, Ctrl-C -
@@ -1765,6 +2219,11 @@ def _run_ndjson(
             fields["detail"] = record.detail
         if record.attempts is not None:
             fields["attempts"] = record.attempts
+        if record.retry_pass is not None:
+            # A SUPERSEDING line: this CV was already reported, and an extra
+            # pass read it again. The last `cv` line of a CV is the row the
+            # file holds; the lines without `pass` are the planned total.
+            fields["pass"] = record.retry_pass
         if result is not None:
             fields["elapsed_ms"] = round(result.elapsed * 1000)
         stream.event("cv", **fields)
@@ -1782,6 +2241,7 @@ def _run_ndjson(
                 mode_word=mode,
                 page_token=page,
                 typed_globals=typed_globals,
+                retry_passes=retry_passes,
             )
         plan = plan_backup(
             settings,
@@ -1792,6 +2252,7 @@ def _run_ndjson(
             sweep=sweep,
             force=force,
             typed_globals=typed_globals,
+            retry_passes=retry_passes,
         )
         catalog = load_catalog()
         backup_run = _BackupRun(
@@ -1863,6 +2324,7 @@ def register(app: typer.Typer) -> None:
         sweep: bool = _ALL_OPT,
         mode: str = _MODE_OPT,
         page: str | None = _PAGE_OPT,
+        retry_passes: int = _RETRY_PASSES_OPT,
         target: str | None = _TARGET,
         address: int | None = _ADDRESS,
         format_: str | None = _FORMAT,
@@ -1915,6 +2377,7 @@ def register(app: typer.Typer) -> None:
                 sweep=sweep,
                 force=force,
                 typed_globals=typed_globals,
+                retry_passes=retry_passes,
             )
         run(
             "backup",
@@ -1929,5 +2392,6 @@ def register(app: typer.Typer) -> None:
                 sweep=sweep,
                 force=force,
                 typed_globals=typed_globals,
+                retry_passes=retry_passes,
             ),
         )

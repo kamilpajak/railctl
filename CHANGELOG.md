@@ -8,6 +8,42 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Added
 
+- **`backup` reads its unacknowledged CVs again before it calls them holes:
+  `--retry-passes N`.** One decoder on this station acknowledges about half its
+  service-mode reads, at random (docs/probe-results.md, "A second decoder reads half the
+  time, in the vendor's own tool too"): two backups a day apart had 13 and 14 holes out
+  of 80, a different set each time. After the normal collection the command now makes up
+  to 2 extra passes over the CVs that ended `no_response` because no acknowledgement
+  came, re-reading only those, in the same shared service sessions as the first reads.
+  `--retry-passes` takes 0 to 5; 0 turns the passes off. At one read in two, 14 holes
+  become about 7 and then 3 or 4, for roughly 50 s more.
+  - **What is not asked again:** a row that is `no_response` for total silence, an
+    `error` row, a `skipped` row, the CVs of an unknown index page - and CV31/CV32
+    themselves, whose late answer could only turn a file "complete" with its indexed CVs
+    still unread. The main track is left out: POM makes its own attempts inside each read.
+  - **A CV that never acknowledges stays a hole.** CV100 on the reference ZIMO costs one
+    more read and one session gap per pass, about 10 s for the two, and is `no_response`
+    afterwards as before; the run still ends `backup_incomplete` with the same exit code.
+  - **Visible on every channel.** A re-read row carries its `attempts` (the human line
+    says `[2 attempts]`). One warning, `backup.holes_retried`, gives `passes`,
+    `max_passes`, `retried`, `filled` (`cv`, `pass`, `attempts`) and `unanswered` (`cv`,
+    `attempts`), plus `failed` and `stopped` when a pass met something other than a
+    missing acknowledgement - which ends the passes and leaves the rows as they were.
+  - **The ndjson stream may now report a CV more than once.** Every re-read is one more
+    `cv` line for a CV already reported, carrying `pass` (from 1) and `attempts`. The
+    last `cv` line of a CV is the row the file holds; the lines without `pass` are still
+    exactly `total` of them. `railctl schema` says so in the option's help.
+  - **A late CV29 or CV8 is recorded, not applied.** When one of them answers only on a
+    pass, its row gets the value and nothing already decided is decided again: the rows
+    keep the names and sources they were given, `catalog.family` stays `"unknown"`, the
+    speed-table CVs stay in the file. `backup.late_answer_not_applied` names each
+    decision, and `backup.vendor_catalog_withheld` then carries `late_manufacturer_id`
+    instead of saying CV8 did not answer. The `decoder` block is built from the rows, so
+    it does carry a late CV8.
+  - The `railctl/backup/v1` file is unchanged: no new key, and `attempts` and `pass` stay
+    out of it. An `--all` sweep gets the passes too, and its confirmation question says
+    they can lengthen the run.
+
 - **`decoder_no_ack` says who said it: `details.no_ack_source`.** `"station"` when the
   command station sent `61 13`; `"inferred"` when railctl decided it, because the station
   kept answering `61 11` (ready, no result stored) until the wait gave up and never sent

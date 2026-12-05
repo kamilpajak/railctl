@@ -902,6 +902,31 @@ BACKUP_PAGE_OPT = Option(
     type="string",
     default=None,
 )
+#: The default and the ceiling of `--retry-passes`. They live here, not in
+#: `commands/backup.py`, only because this module cannot import a command; the
+#: reasoning for both numbers is beside `HOLE_PASSES` there.
+BACKUP_RETRY_PASSES_DEFAULT: Final[int] = 2
+BACKUP_RETRY_PASSES_MAX: Final[int] = 5
+#: The warning that summarises the passes. Named here because the option's
+#: help quotes it, and `commands/backup.py` emits it under this same constant.
+BACKUP_HOLES_RETRIED_EVENT: Final[str] = "backup.holes_retried"
+#: This row's help is also where `railctl schema` documents how the ndjson
+#: stream supersedes a row: the manifest publishes command and option help and
+#: nothing about stream lines, so the rule rides on the option that causes it.
+BACKUP_RETRY_PASSES_OPT = Option(
+    name="--retry-passes",
+    help=(
+        f"how many extra passes re-read the CVs that were not acknowledged, 0 to "
+        f"{BACKUP_RETRY_PASSES_MAX}; 0 turns them off. Programming track only. A CV that "
+        f"answers on a pass is filled in, one that never does stays no_response, and the "
+        f"{BACKUP_HOLES_RETRIED_EVENT} warning lists both. In ndjson every re-read is one "
+        f"more cv line for a CV already reported, carrying pass and attempts: the last cv "
+        f"line of a CV is the row in the file, and the lines without pass are the planned "
+        f"total"
+    ),
+    type="integer",
+    default=BACKUP_RETRY_PASSES_DEFAULT,
+)
 
 #: `cv read`'s whole family, unchanged: a backup is a batch of CV reads through
 #: the same station paths, so everything that family can produce - the
@@ -951,6 +976,7 @@ _BACKUP = CommandMeta(
         BACKUP_ALL_OPT,
         BACKUP_MODE_OPT,
         BACKUP_PAGE_OPT,
+        BACKUP_RETRY_PASSES_OPT,
     ),
 )
 
@@ -1613,7 +1639,10 @@ _COMMAND_EXIT_MEANINGS: Final[dict[str, dict[int, str]]] = {
             "the backup ran and the file was written, but it has holes - a no_response or "
             "error row (code backup_incomplete); or the backup file itself could not be "
             "written (code backup_file); or a station or programming failure stopped it. A "
-            "skipped row never causes this - a recorded decision is not a hole. An --all "
+            "skipped row never causes this - a recorded decision is not a hole. On the "
+            "programming track a CV that was not acknowledged is read again first, a "
+            "bounded number of times (--retry-passes), and only one still silent after "
+            "that is a hole: unknown, not absent. An --all "
             "sweep NORMALLY ends here: most CV numbers are not implemented in any decoder, "
             'and silence and "this CV does not exist" cannot be told apart on this '
             "hardware, so those rows are no_response and the file is incomplete by "

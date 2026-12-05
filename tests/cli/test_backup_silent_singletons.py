@@ -25,7 +25,7 @@ from typer.testing import CliRunner
 
 from railctl.backup import read_backup
 from railctl.catalog import curated_cvs, load_catalog
-from railctl.cli.commands.backup import SINGLETON_READS
+from railctl.cli.commands.backup import HOLE_PASSES, SINGLETON_READS
 from railctl.cli.main import app
 from railctl.errors import (
     NO_ACK_SOURCE_STATION,
@@ -222,7 +222,8 @@ def test_the_human_row_of_a_cv_that_never_answered_carries_the_count_too(monkeyp
     assert result.exit_code == DOMAIN_FAILURE_EXIT_CODE
     (line,) = [line for line in result.stdout.splitlines() if line.startswith("CV8 ")]
     assert ": no_response (" in line
-    assert line.endswith(f"[{SINGLETON_READS} attempts]")
+    # Its own retries, then one more read on each extra pass over the holes.
+    assert line.endswith(f"[{SINGLETON_READS + HOLE_PASSES} attempts]")
 
 
 # -- what is still an abort -----------------------------------------------------

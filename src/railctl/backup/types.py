@@ -61,6 +61,11 @@ class CvRecord:
     before giving up, when the error recorded it. The ndjson `cv` line
     emits it; the file writer emits its explicit keys only, so it never
     reaches a file row.
+
+    `retry_pass` is stream-side too: which of a backup's extra passes over
+    its unacknowledged CVs produced this row, counted from 1, and `None` for
+    a row of the normal collection. The ndjson `cv` line emits it as `pass`,
+    and it is what tells a superseding line from a first one.
     """
 
     cv: int
@@ -70,6 +75,7 @@ class CvRecord:
     value: int | None = None
     detail: str | None = None
     attempts: int | None = None
+    retry_pass: int | None = None
 
     def __post_init__(self) -> None:
         if self.status is ReadStatus.OK and self.value is None:
