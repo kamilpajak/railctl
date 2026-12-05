@@ -673,8 +673,9 @@ def _note_page_left_unknown(
     not), or where it was; this layer cannot tell which. On the programming
     track the station read the pair first and puts it back after a failure as
     well, and says how that went on the error itself (`page_phase`,
-    `page_restore`). The error envelope carries no warnings, so the fact goes
-    into `details` and the hint, the two fields both output formats publish:
+    `page_restore`). The fact goes into `details` and the hint - it is about
+    the failure itself, not something the run said before it - and the station
+    events ride there too (as names; the envelope's `warnings` carries them whole):
     `page_selection.state` is `"unknown"` (`PAGE_STATE_UNKNOWN`, an open set),
     never a guess, and the station events seen so far (a `page.unverified`
     among them) ride along instead of being dropped. A selection that read
@@ -1176,7 +1177,8 @@ def register(app: typer.Typer) -> None:
                 events.attach_to(outcome)
                 outcome.link = link_info(station, settings)
                 outcome.station = station_info(station)
-            except BaseException:
+            except BaseException as exc:
+                events.carry_to(exc)
                 close_quietly(station)
                 raise
             return close_after(station, outcome)
@@ -1481,7 +1483,8 @@ def register(app: typer.Typer) -> None:
                 events.attach_to(outcome)
                 outcome.link = link_info(station, settings)
                 outcome.station = station_info(station)
-            except BaseException:
+            except BaseException as exc:
+                events.carry_to(exc)
                 close_quietly(station)
                 raise
             return close_after(station, outcome)

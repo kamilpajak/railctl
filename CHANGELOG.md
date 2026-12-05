@@ -8,6 +8,29 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Added
 
+- **`decoder_no_ack` says who said it: `details.no_ack_source`.** `"station"` when the
+  command station sent `61 13`; `"inferred"` when railctl decided it, because the station
+  kept answering `61 11` (ready, no result stored) until the wait gave up and never sent
+  `61 13`. Both used to publish one message, "no acknowledgement from the decoder (61 13)",
+  including when no `61 13` had been on the wire. The code string is unchanged, and neither
+  value is a negative answer: both stay `no_response` in a backup and `unknown` in the
+  doctor, whose D4-D6 text no longer says the decoder "answered 61 13" for the inferred
+  kind (and D4 says "was not recorded" for an error that carries no source, rather than
+  calling it inferred). The inferred error also carries `details.ready_streak`. `railctl schema` lists the
+  field and both values on the `decoder_no_ack` row, under a new optional `details` key
+  that only rows with a documented field carry.
+
+- **The error envelope carries `warnings`.** `railctl/error/v1` gains one optional key,
+  `warnings`: always an array, in the result envelope's `{name, message, details}` shape,
+  holding what the run gathered before it failed. Until now a failed command dropped them,
+  so a service-mode read that was retried (`service.session_retried`) and then failed was
+  published exactly like one that was never retried. The human text prints each as a
+  `warning: <name>: <message>` line on stderr under the `error:` line. `cv read`,
+  `cv write`, `backup`, `restore` and `diff` carry their station events this way, on the
+  ndjson paths too (the stream still has each as an `event` line; the stderr envelope is a
+  second channel). `service.session_retried` also got its own sentence in place of the
+  generic "the station reported ..." one.
+
 - **`cv write` takes `--page CV31:CV32`, so CV257-512 can be written at all.** Before this,
   `Programming.cv_write` demanded a page for an indexed CV and `cv write` had no way to pass
   one, so CV266 (`volume_master`) was unwritable on both tracks. The flag parses exactly as
@@ -49,6 +72,47 @@ All notable changes to this project are documented in this file. The format foll
   example page that would only be refused next.
 
 ### Changed
+
+- **`decoder_no_ack` is retryable: exit code 7 and `retryable: true`, where it was 9 and
+  `false`.** This changes what an existing field says for an existing code. The old value
+  was measured wrong (docs/probe-results.md, "The session gap crosses invocations"): a
+  service-mode session opened too soon after the previous one is answered `61 13` and
+  heals with a 3 s wait, and one decoder on this station acknowledges only about half its
+  reads. A rerun is safe for a write as well - it writes the same absolute value and reads
+  it back. **One instance keeps exit 9 and `retryable: false`:** a `decoder_no_ack` with
+  `details.page_phase: "restore"`, raised while CV31/CV32 were being put back after an
+  indexed read or write. A rerun of that would take the page the failed run left selected
+  for the one the decoder started on, so it must be put back by hand first. `retryable`
+  and `exit_code` always agree inside one envelope. `railctl schema` lists the code with
+  `retryable: true`, `exit_code: 7`, and names the exception on the same row: its
+  `details` now document `page_phase` (with `restore` marked exit 9, retryable false),
+  `attempts`, `ready_streak` and `write` beside `no_ack_source`.
+- **The no-acknowledgement hint no longer names a cause nobody established.** It lists the
+  candidates as candidates (a session opened too soon, a decoder that acknowledges only
+  some of the time, wheel contact) and says a rerun is safe. "The session-gap retry
+  already ran" is gone from the fixed text: it was printed on failures no retry had been
+  run for. When the first-session retry did run and failed too, the error says so -
+  `details.attempts: 2`, a sentence appended to the hint, and the
+  `service.session_retried` warning in the envelope - and the hint then leaves "a session
+  opened too soon" off its list, since that gap was just waited out. A read's list also
+  names a CV that never acknowledges a read (CV100 on the reference decoder).
+- **"Try again" has a bound, and the hint states it.** `decoder_no_ack` exits 7 because a
+  rerun usually helps, not because it always will: CV100 never acknowledges, in any
+  session, and one failed attempt cannot tell it from a flaky read. Every
+  no-acknowledgement hint now ends "retry a few times, not without end: a CV that still
+  does not acknowledge is unknown, not absent", and exit code 7's sentence in `--help`
+  and `railctl schema` says the same. `retryable` stays `true` after the programmer's own
+  retry failed (`details.attempts: 2`): on a decoder that acknowledges half its reads two
+  misses in a row is one run in four, and a rerun is still the measured remedy.
+- **A `cv write` whose read-back was not acknowledged says the write went out.** The
+  write was sent (and on the programming track echoed by the station), and only the
+  verification read failed; that used to be published as a plain read failure. The error
+  keeps its code, exit 7 and `no_ack_source`, and gains
+  `details.write: {cv, value, state: "written", verified: null}` - the shape a failed
+  page restore already publishes; `null` because nothing measured a mismatch - and a hint
+  that opens on the write and says not to assume the CV is unchanged. Any other failure
+  of the read-back gets the same `details.write`. A page restore that fails after such a
+  read-back reports that write as `written`, not `failed`.
 
 - **JSON shapes around the decoder's maker (catalog by manufacturer).**
   - The decoder's make is published as **`profile`**: the name of the catalog profile CV8
@@ -139,6 +203,46 @@ All notable changes to this project are documented in this file. The format foll
   since `--page` there is `page_not_applicable`.
 
 ### Fixed
+
+- **`backup` no longer aborts when CV31, CV32, CV29 or CV8 is not acknowledged.** These
+  four are read first, one at a time, and a `decoder_no_ack` on any of them used to end
+  the run before a file existed - on a decoder that acknowledges about half its reads,
+  most runs. Now:
+  - The read is asked again, up to 3 times in service mode, each in its own session after
+    the session gap. Every repeat is reported: warning (and ndjson `event`)
+    **`backup.singleton_retried`** with `details: {cv, attempts, answered}`; the ndjson
+    `cv` line and the human row carry the attempt count for that row. The warning is also
+    in the error envelope of a run that one of these reads then stopped for another reason
+    (`answered: false`). A row's `attempts` is the number of read attempts the station
+    layer reports, as it already was for every other row: service sessions on the
+    programming track, the POM read's own attempts on the main track.
+  - A read that never answers is a `no_response` row with no value, and the run goes on.
+    The file is incomplete (exit 9, `backup_incomplete`), as with any other hole.
+  - **The index page is unknown when CV31 or CV32 stayed silent** - not assumed to be
+    the default page. The planned CVs in 257..512 are not read (rows `skipped`, with the
+    reason), the neutral-page check is not run on half a pair, and the warning is
+    **`backup.index_page_unknown`** with `details: {cv31, cv32, not_read}`. `not_read`
+    lists exactly the rows skipped for the page; a CV the mode could not reach anyway
+    keeps that reason on its row and is not counted. A `--page` given on such a run is
+    neither checked nor used, and the warning says so (`details.declared`, present only
+    then).
+  - A file with `"page_known": false` reads back whatever the selector that did answer
+    read; the reader no longer compares that row against the placeholder pair.
+  - **Backup file: new optional top-level key `"page_known": false`**, written only in
+    that case (absent means known, as in every file written before). `page` keeps its
+    type and is then a placeholder `[0, 0]`, not a measurement. `restore` skips its page
+    comparison for such a file (it holds nothing above CV256, and one that does is
+    refused with `index_page_required`, `details.reason: "file_page_unknown"`); `diff`
+    refuses such a file with the same code and reason. A railctl older than this one
+    reads the file but treats the placeholder as the page.
+  - **The speed-table choice is unknown when CV29 stayed silent**: the speed-table CVs
+    are read as well rather than left out on a guess, and the warning is
+    **`backup.cv29_unknown`** with `details: {speed_table_cvs}`.
+  - CV8 silent was already "make unknown" (`backup.vendor_catalog_withheld`); it now gets
+    the same retry first.
+  - Unchanged: `decoder_not_responding` (nothing answered at all), a refusal and a short
+    circuit on CV31/CV32/CV29 still stop the run. On the main track (POM) nothing is
+    asked twice - POM makes its own attempts - but a no-ack there is a hole too.
 
 - **ZIMO's CV meanings are applied only to a decoder whose CV8 reads 145.** The catalog is
   ZIMO's, and every command used to name, range-check and gate on it whatever the decoder

@@ -322,3 +322,13 @@ def test_a_document_round_trips_through_python_json_unchanged():
     # survive a parse-and-redump by any JSON tool with its content intact.
     text = write_backup(make_document())
     assert json.dumps(json.loads(text), indent=2, ensure_ascii=False) + "\n" == text
+
+
+def test_page_known_is_absent_when_true_and_sits_before_interrupted_when_false():
+    # Same rule as `interrupted`: written only when it says something. `page`
+    # keeps its type either way - v1 may gain a key, not change one.
+    assert "page_known" not in json.loads(write_backup(make_document()))
+    unknown = json.loads(write_backup(make_document(page_known=False, interrupted=True)))
+    assert list(unknown) == [*TOP_LEVEL_KEYS[:-1], "page_known", "interrupted", "cvs"]
+    assert unknown["page_known"] is False
+    assert unknown["page"] == [0, 0]

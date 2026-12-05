@@ -60,6 +60,14 @@ NOT_FOUND_EXIT_CODE: Final[int] = 4
 #: The same invocation may succeed later. Exactly the classes whose `code` is in
 #: `result.RETRYABLE_CODES`, and nothing else: a script that retries on any
 #: other value is retrying a real answer or a bug, and neither improves.
+#:
+#: "May", with a bound. For three of the four codes the condition clears by
+#: itself. `decoder_no_ack` usually does - a session opened too soon, a decoder
+#: that acknowledges half its reads - and for one measured CV it never does
+#: (docs/probe-results.md, "CV100 does not acknowledge, reproducibly"), with
+#: nothing in a single failure to tell the cases apart. So the published
+#: sentence says to retry a few times and then stop, and a CV that still does
+#: not acknowledge is unknown - never absent.
 RETRYABLE_EXIT_CODE: Final[int] = 7
 
 #: Some steps of a multi-step mutation ran and a later one failed. Not an error
@@ -116,8 +124,9 @@ EXIT_MEANINGS: Final[Mapping[int, str]] = MappingProxyType(
         USAGE_EXIT_CODE: "usage error - a bad flag, value, or missing argument",
         NOT_FOUND_EXIT_CODE: "the target was named and is not there",
         RETRYABLE_EXIT_CODE: (
-            "transient - the same invocation may succeed later; error.code says which of "
-            "the three retryable conditions it was"
+            "transient - the same invocation may succeed later, which is not a promise "
+            "that it will: retry a few times, not without end; error.code says which "
+            "retryable condition it was"
         ),
         PARTIAL_EXIT_CODE: (
             "partial - some steps of this command completed and a later one failed; the "

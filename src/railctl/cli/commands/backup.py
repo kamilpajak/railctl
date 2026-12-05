@@ -53,6 +53,7 @@ summary. A consumer must therefore key on `type`, never on line position.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import sys
 import time
@@ -133,10 +134,11 @@ from railctl.cli.deps import (
     station_info,
 )
 from railctl.cli.render import NdjsonStream
-from railctl.cli.result import CommandResult, ErrorReport
+from railctl.cli.result import CommandResult, ErrorReport, ResultWarning, carry_warnings
 from railctl.errors import (
     AbortedError,
     BackupIncompleteError,
+    DecoderNoAckError,
     IndexPageRequiredError,
     PomReadUnsupportedError,
     RailctlError,
@@ -144,6 +146,7 @@ from railctl.errors import (
 )
 from railctl.exit_codes import USAGE_EXIT_CODE
 from railctl.station import CvPage, CvReadOutcome, CvResult, CvSpec, ProgMode
+from railctl.station.types import INDEXED_CV_RANGE
 from railctl.xbus.cv import MAX_CV_DIRECT, MAX_CV_EXT, MAX_CV_Z21
 
 if TYPE_CHECKING:
@@ -267,6 +270,29 @@ DEFAULT_PAGE: Final[CvPage] = (0, 0)
 #: still stops a backup, because there the same CV numbers mean something
 #: the catalog does not name.
 NEUTRAL_PAGES: Final[frozenset[CvPage]] = frozenset({(0, 0), (0, 1)})
+
+#: How many times one of the four leading reads (CV31, CV32, CV29, CV8) is
+#: asked before a missing acknowledgement is taken for the answer. Each ask is
+#: its own service session, and the programmer waits out the measured gap
+#: between two sessions by itself, so a repeat here IS the wait - nothing in
+#: this file sleeps. Three, because the decoder this was written for
+#: acknowledges about half its reads (three misses in a row: roughly one run
+#: in eight), and because four silent CVs at this bound still finish in about
+#: a minute rather than hanging a backup on a decoder that will never answer.
+SINGLETON_READS: Final[int] = 3
+
+#: The warnings (and ndjson `event` names) a softened leading read produces.
+#: Stable: a caller routes on these.
+SINGLETON_RETRIED_EVENT: Final[str] = "backup.singleton_retried"
+PAGE_UNKNOWN_EVENT: Final[str] = "backup.index_page_unknown"
+CV29_UNKNOWN_EVENT: Final[str] = "backup.cv29_unknown"
+
+#: The row detail of an indexed CV a run did not read because it could not say
+#: which register that number names.
+PAGE_UNKNOWN_DETAIL: Final[str] = (
+    "not read: CV31/CV32 did not both answer, so the index page is unknown and this CV "
+    "number names a different register on each page"
+)
 
 #: The design's step 4, in read order: CV7/CV8 (version, manufacturer) and
 #: CV250-253 (decoder type and the three serial bytes) fill the `decoder`
@@ -664,6 +690,43 @@ class _Context:
         }
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class _LeadingRead:
+    """One of the four leading reads, however it ended.
+
+    `sessions` is how many read attempts are known to stand behind it: one per
+    ask, plus whatever the station layer says it already repeated inside an
+    ask (`details.attempts`). In service mode each of those is a session of
+    its own. Over POM this command asks once and the station layer makes its
+    own attempts inside that one ask, so the count there is the station's
+    (`details.attempts` of the POM read) and no `backup.singleton_retried` is
+    emitted - nothing was asked twice by THIS command. The row's `attempts`
+    therefore means "read attempts the station layer reports", in both modes.
+    A lower bound for a read that ANSWERED - a result carries no count - which
+    is why the station's own `service.session_retried` event is published
+    beside it.
+    """
+
+    cv: int
+    result: CvResult | None
+    error: RailctlError | None
+    sessions: int
+
+    @property
+    def value(self) -> int | None:
+        return None if self.result is None else self.result.value
+
+
+def _sessions_behind(error: RailctlError) -> int:
+    attempts = error.details.get("attempts")
+    return attempts if isinstance(attempts, int) and not isinstance(attempts, bool) else 1
+
+
+#: One thing a collection decided because a leading read stayed silent: the
+#: warning's name, its sentence and its details.
+_Notice = tuple[str, str, dict[str, object]]
+
+
 class _Collection:
     """Design C6 steps 2-5, with every row recorded AS IT ARRIVES.
 
@@ -684,8 +747,14 @@ class _Collection:
         sweep_to: int | None = None,
         on_start: Callable[[int, ProgMode], None] | None = None,
         on_cv: Callable[[CvRecord, CvResult | None], None] | None = None,
+        on_notice: Callable[[str, dict[str, object]], None] | None = None,
     ) -> None:
         self._station = station
+        #: Told about each notice as it is decided - the ndjson `event` line.
+        self._on_notice = on_notice
+        #: Every notice so far, in order, for the envelope a buffered run
+        #: builds afterwards and for the error envelope of a run that failed.
+        self.notices: list[_Notice] = []
         self._full_catalog = catalog
         #: What CV8 read, or `None` until it has - and for good if it did not
         #: answer. Unknown is neither ZIMO nor not-ZIMO, see `_adopt_manufacturer`.
@@ -718,9 +787,83 @@ class _Collection:
         self.speed_table_included = False
 
     def collect(self) -> None:
-        selector_31 = self._singleton(31)
-        selector_32 = self._singleton(32)
-        page: CvPage = (selector_31.value, selector_32.value)
+        selector_31 = self._leading_read(31)
+        selector_32 = self._leading_read(32)
+        # Both or neither: one selector alone names no page, and pairing a
+        # measured CV31 with an assumed CV32 would be exactly the guess this
+        # run exists not to make.
+        if selector_31.value is not None and selector_32.value is not None:
+            self._adopt_page((selector_31.value, selector_32.value))
+        config_29 = self._leading_read(29)
+        # CV8 before the plan, because the plan depends on it: ZIMO's catalog
+        # is ZIMO's meaning of those CV numbers and nobody else's. Any failure
+        # of it is a hole in the decoder block, never an abort - exactly as it
+        # was when CV8 rode in the identity batch.
+        manufacturer = self._leading_read(MANUFACTURER_CV, soft=True)
+        self._adopt_manufacturer(manufacturer)
+        planned = self._planned_cvs(config_29.value)
+        self.planned = tuple(planned)
+        # A sweep asks only for CVs inside its own bound, so nothing is ever
+        # out of range there and `_bound_detail` has nothing to explain; the
+        # curated list is the one that can name a CV the resolved mode cannot
+        # reach.
+        out_of_reach: list[int] = []
+        if self._sweep_to is None:
+            bound = reachable_bound(self.mode, self._station.capabilities)
+            out_of_reach = [cv for cv in planned if cv > bound]
+        # Decided ONCE, here, and used twice below - for the warning and for
+        # the rows - so the two cannot give different reasons for one CV. A CV
+        # this mode could not have reached anyway keeps that reason: it would
+        # still be true on a known page.
+        page_skipped: list[int] = []
+        if self.page is None:
+            page_skipped = [
+                cv for cv in planned if cv in INDEXED_CV_RANGE and cv not in out_of_reach
+            ]
+            self._note_unknown_page(
+                selector_31, selector_32, page_skipped, also_out_of_reach=out_of_reach
+            )
+        if config_29.value is None and self._sweep_to is None:
+            self._note_unknown_cv29(planned)
+        # For a sweep this is a fact about the RANGE, not about CV29 bit 4:
+        # the speed-table CVs are inside every bound a sweep can take, so the
+        # file carries them whether or not the decoder has the table selected.
+        self.speed_table_included = any(
+            entry.needs_speed_table
+            for entry in (self._catalog.get(cv) for cv in planned)
+            if entry is not None
+        )
+        if self._on_start is not None:
+            self._on_start(len(planned), self.mode)
+        for read in (selector_31, selector_32, config_29, manufacturer):
+            self._record_leading(read)
+        for cv in out_of_reach:
+            self._record(
+                CvRecord(
+                    cv=cv,
+                    name=self.name_for(cv),
+                    status=ReadStatus.SKIPPED,
+                    detail=_bound_detail(cv, self.mode, self._station.capabilities),
+                ),
+                None,
+            )
+        for cv in page_skipped:
+            name, source = self.name_source(cv)
+            self._record(
+                CvRecord(
+                    cv=cv,
+                    name=name,
+                    status=ReadStatus.SKIPPED,
+                    source=source,
+                    detail=PAGE_UNKNOWN_DETAIL,
+                ),
+                None,
+            )
+        remaining = [cv for cv in planned if cv not in self.records]
+        self._batch([cv for cv in IDENTITY_CVS if cv in remaining])
+        self._batch([cv for cv in remaining if cv not in IDENTITY_CVS])
+
+    def _adopt_page(self, page: CvPage) -> None:
         if page not in NEUTRAL_PAGES and self._declared_page is None:
             neutral = ", ".join(f"{high}:{low}" for high, low in sorted(NEUTRAL_PAGES))
             raise IndexPageRequiredError(
@@ -736,55 +879,87 @@ class _Collection:
         if self._declared_page is not None and self._declared_page != page:
             self.page_mismatch = self._declared_page
         self.page = page
-        config_29 = self._singleton(29)
-        # CV8 before the plan, because the plan depends on it: ZIMO's catalog
-        # is ZIMO's meaning of those CV numbers and nobody else's. Unlike the
-        # selectors and CV29 its failure does not abort - it is a hole in the
-        # decoder block, exactly as it was when CV8 rode in the identity batch.
-        manufacturer = self._soft_singleton(MANUFACTURER_CV)
-        self._adopt_manufacturer(manufacturer)
-        planned = self._planned_cvs(config_29.value)
-        self.planned = tuple(planned)
-        # For a sweep this is a fact about the RANGE, not about CV29 bit 4:
-        # the speed-table CVs are inside every bound a sweep can take, so the
-        # file carries them whether or not the decoder has the table selected.
-        self.speed_table_included = any(
-            entry.needs_speed_table
-            for entry in (self._catalog.get(cv) for cv in planned)
-            if entry is not None
-        )
-        if self._on_start is not None:
-            self._on_start(len(planned), self.mode)
-        for result in (selector_31, selector_32, config_29):
-            self._record_result(result)
-        # CV8 is an NMRA entry, so its name is the same in every view.
-        self._record(
-            record_for(manufacturer, source=self.name_source(MANUFACTURER_CV)[1]),
-            manufacturer.result,
-        )
-        if self._sweep_to is None:
-            # A sweep asks only for CVs inside its own bound, so nothing is
-            # ever out of range there and `_bound_detail` has nothing to
-            # explain; the curated list is the one that can name a CV the
-            # resolved mode cannot reach.
-            bound = reachable_bound(self.mode, self._station.capabilities)
-            for cv in planned:
-                if cv > bound:
-                    self._record(
-                        CvRecord(
-                            cv=cv,
-                            name=self.name_for(cv),
-                            status=ReadStatus.SKIPPED,
-                            detail=_bound_detail(cv, self.mode, self._station.capabilities),
-                        ),
-                        None,
-                    )
-        remaining = [cv for cv in planned if cv not in self.records]
-        self._batch([cv for cv in IDENTITY_CVS if cv in remaining])
-        self._batch([cv for cv in remaining if cv not in IDENTITY_CVS])
 
-    def _planned_cvs(self, cv29: int) -> list[int]:
+    def _notice(self, name: str, message: str, details: dict[str, object]) -> None:
+        self.notices.append((name, message, details))
+        if self._on_notice is not None:
+            self._on_notice(name, dict(details))
+
+    def _note_unknown_page(
+        self,
+        selector_31: _LeadingRead,
+        selector_32: _LeadingRead,
+        not_read: list[int],
+        *,
+        also_out_of_reach: list[int],
+    ) -> None:
+        """`not_read` is exactly the rows recorded with `PAGE_UNKNOWN_DETAIL`.
+
+        It used to be every planned CV in 257..512, including the ones the
+        resolved mode cannot reach at all - whose rows say THAT, not this. The
+        warning then counted fourteen CVs as left unread for the page while
+        all fourteen rows gave the mode's bound as the reason.
+        """
+        silent = " and ".join(
+            f"CV{read.cv}" for read in (selector_31, selector_32) if read.value is None
+        )
+        window = f"{INDEXED_CV_RANGE.start}..{INDEXED_CV_RANGE[-1]}"
+        unreachable = sum(1 for cv in also_out_of_reach if cv in INDEXED_CV_RANGE)
+        beyond = (
+            f" ({unreachable} more planned CVs in that window are out of this mode's reach "
+            f"whatever the page, and their rows say so)"
+            if unreachable
+            else ""
+        )
+        details: dict[str, object] = {
+            "cv31": selector_31.value,
+            "cv32": selector_32.value,
+            "not_read": not_read,
+        }
+        declared = ""
+        if self._declared_page is not None:
+            # Refusing to take `--page` for a measurement is the point; saying
+            # nothing about having dropped it was the gap.
+            high, low = self._declared_page
+            details["declared"] = [high, low]
+            declared = (
+                f". --page {high}:{low} was given, and was neither checked against the "
+                f"decoder nor used: a declared page is not a measured one"
+            )
+        self._notice(
+            PAGE_UNKNOWN_EVENT,
+            f"{silent} did not answer, so which CV31/CV32 index page the decoder is on is "
+            f"unknown - not the default page and not another one. {len(not_read)} planned "
+            f"CVs in {window} were not read for that reason, because the same number names "
+            f"a different register on each page{beyond}; the file says "
+            f'"page_known": false and its page pair is a placeholder{declared}. Back the '
+            f"decoder up again once both selectors answer",
+            details,
+        )
+
+    def _note_unknown_cv29(self, planned: list[int]) -> None:
+        speed_table = [
+            cv
+            for cv in planned
+            if (entry := self._catalog.get(cv)) is not None and entry.needs_speed_table
+        ]
+        self._notice(
+            CV29_UNKNOWN_EVENT,
+            f"CV29 did not answer, so whether the decoder uses its own speed table is "
+            f"unknown. The {len(speed_table)} speed-table CVs were read as well rather "
+            f"than left out on a guess; speed_table_included says they are in the file, "
+            f"not that the decoder has the table selected",
+            {"speed_table_cvs": speed_table},
+        )
+
+    def _planned_cvs(self, cv29: int | None) -> list[int]:
         """Every CV this run answers for, ascending.
+
+        `cv29` is `None` when CV29 never answered. The curated set is then
+        every entry of the catalog in force, speed table included: which of
+        the two sets applies is exactly what was not measured, and reading
+        the larger one loses nothing, where assuming "no speed table" would
+        silently drop CVs the decoder may be running on.
 
         The whole swept range for `--all`, the curated set CV29 selects
         otherwise. CV31 and CV32 stay IN the swept range - they are read as
@@ -795,9 +970,11 @@ class _Collection:
         """
         if self._sweep_to is not None:
             return list(range(1, self._sweep_to + 1))
+        if cv29 is None:
+            return sorted(self._catalog)
         return curated_cvs(self._catalog, cv29)
 
-    def _adopt_manufacturer(self, outcome: CvReadOutcome) -> None:
+    def _adopt_manufacturer(self, outcome: _LeadingRead) -> None:
         """Decide, from CV8, which catalog entries this run reads and names.
 
         ZIMO (145): all of them, as before. Another maker: the NMRA entries
@@ -810,8 +987,7 @@ class _Collection:
         value nothing documents already has, so `restore` will not write them
         back without `--include-sweep`.
         """
-        if outcome.result is not None:
-            self.manufacturer_id = outcome.result.value
+        self.manufacturer_id = outcome.value
         zimo = is_zimo(self.manufacturer_id)
         self._name_catalog = catalog_for(self._full_catalog, self.manufacturer_id)
         self._catalog = self._full_catalog if zimo is None else self._name_catalog
@@ -842,30 +1018,84 @@ class _Collection:
     def name_for(self, cv: int) -> str:
         return self.name_source(cv)[0]
 
-    def _soft_singleton(self, cv: int) -> CvReadOutcome:
-        """One `cv_read` whose failure is a HOLE, not an abort - the outcome
-        a batch would have produced for it."""
-        spec = CvSpec(cv=cv, name=self.name_for(cv))
-        try:
-            result = self._station.cv_read(cv, address=self._read_address, mode=self.mode)
-        except RailctlError as exc:
-            return CvReadOutcome(spec=spec, result=None, error=exc)
-        return CvReadOutcome(spec=spec, result=result, error=None)
+    def _leading_read(self, cv: int, *, soft: bool = False) -> _LeadingRead:
+        """One of CV31, CV32, CV29 and CV8, asked up to `SINGLETON_READS` times.
 
-    def _singleton(self, cv: int) -> CvResult:
-        """One `cv_read` whose failure ABORTS the run: without the page and
-        CV29 there is no honest file to write. Service-mode silence carries
-        the same placement guidance `cv read` attaches."""
-        try:
-            return self._station.cv_read(cv, address=self._read_address, mode=self.mode)
-        except RailctlError as exc:
-            raise _with_guidance(exc, mode=self.mode) from None
+        Only a missing acknowledgement is asked again, and only in service
+        mode: that is the failure measured to come and go on this station
+        (`errors.EXIT_CODES`), each ask is a session of its own, and the
+        programmer waits out the session gap before it opens the next. POM
+        makes its own attempts and has no such gap, so there it is asked once.
 
-    def _record_result(self, result: CvResult) -> None:
-        name, source = self.name_source(result.cv)
-        spec = CvSpec(cv=result.cv, name=name)
-        outcome = CvReadOutcome(spec=spec, result=result, error=None)
-        self._record(record_for(outcome, source=source), result)
+        A read that never answers is returned as a hole, not raised - the
+        caller records it `no_response` and treats what hung on it as unknown.
+        Every OTHER failure keeps its old meaning: total silence, a refusal
+        and a short circuit say something about the bench rather than about
+        one CV, and stop the run with the same placement guidance `cv read`
+        attaches. `soft` is CV8's rule, where any failure is a hole.
+        """
+        asks = SINGLETON_READS if self.mode is ProgMode.SERVICE else 1
+        sessions = 0
+        read: _LeadingRead | None = None
+        asked = 0
+        while read is None:
+            asked += 1
+            try:
+                result = self._station.cv_read(cv, address=self._read_address, mode=self.mode)
+            except DecoderNoAckError as exc:
+                sessions += _sessions_behind(exc)
+                if asked >= asks:
+                    read = _LeadingRead(cv=cv, result=None, error=exc, sessions=sessions)
+            except RailctlError as exc:
+                if not soft:
+                    if asked > 1:
+                        # BEFORE the raise. The run ends here, and the error
+                        # envelope is built from the notices gathered so far:
+                        # said after the loop, as it first was, this one was
+                        # never said at all, and a read that had been asked
+                        # three times aborted looking like one asked once.
+                        self._note_retried(
+                            cv,
+                            sessions + 1,
+                            answered=False,
+                            ending=(
+                                f"the last read failed for a different reason "
+                                f"({type(exc).code}) and stopped the run"
+                            ),
+                        )
+                    raise _with_guidance(exc, mode=self.mode) from None
+                read = _LeadingRead(cv=cv, result=None, error=exc, sessions=sessions + 1)
+            else:
+                read = _LeadingRead(cv=cv, result=result, error=None, sessions=sessions + 1)
+        if asked > 1:
+            if read.result is not None:
+                ending = "it answered on the last one"
+            elif isinstance(read.error, DecoderNoAckError):
+                ending = "it never answered, and is recorded as no_response"
+            else:
+                ending = "the last read failed for a different reason, and the row records it"
+            self._note_retried(cv, read.sessions, answered=read.result is not None, ending=ending)
+        return read
+
+    def _note_retried(self, cv: int, sessions: int, *, answered: bool, ending: str) -> None:
+        self._notice(
+            SINGLETON_RETRIED_EVENT,
+            f"CV{cv} was not acknowledged and was read again, each time in a new "
+            f"service session after the session gap - {sessions} sessions in all; {ending}",
+            {"cv": cv, "attempts": sessions, "answered": answered},
+        )
+
+    def _record_leading(self, read: _LeadingRead) -> None:
+        # Named here, after CV8 was adopted, so the row carries the name the
+        # catalog in force gives it - the same call every batch row goes through.
+        name, source = self.name_source(read.cv)
+        outcome = CvReadOutcome(
+            spec=CvSpec(cv=read.cv, name=name), result=read.result, error=read.error
+        )
+        record = record_for(outcome, source=source)
+        if read.sessions > 1:
+            record = dataclasses.replace(record, attempts=read.sessions)
+        self._record(record, read.result)
 
     def _record(self, record: CvRecord, result: CvResult | None) -> None:
         if result is not None and self.encoding is None:
@@ -970,6 +1200,8 @@ def _document(
         # unable to tell a sweep without zeroes from a file written before
         # the key existed.
         caveats=SWEEP_CAVEATS if set_name == SWEEP_SET_NAME else (),
+        # `page` above falls back to the placeholder pair; this is what says so.
+        page_known=collection.page is not None,
     )
 
 
@@ -986,7 +1218,10 @@ class _BackupRun:
         on_start: Callable[[int, ProgMode], None] | None = None,
         on_cv: Callable[[CvRecord, CvResult | None], None] | None = None,
         on_event: Callable[[str, dict[str, object]], None] | None = None,
+        on_notice: Callable[[str, dict[str, object]], None] | None = None,
     ) -> None:
+        #: How the collection's notices are published as they are decided.
+        self._on_notice = on_notice
         self.plan = plan
         self._catalog = catalog
         self._settings = settings
@@ -1026,6 +1261,7 @@ class _BackupRun:
             sweep_to=sweep_to,
             on_start=self._on_start,
             on_cv=self._cv_callback(),
+            on_notice=self._on_notice,
         )
         self.collection = collection
         try:
@@ -1147,11 +1383,19 @@ class _BackupRun:
 
 def _row_line(record: CvRecord) -> str:
     label = f"CV{record.cv} {record.name}"
+    # How many reads stand behind the row, when it took more than one - a
+    # value that needed three asks and one that needed one are not the same
+    # evidence about the decoder on the track.
+    tried = (
+        f" [{record.attempts} attempts]"
+        if record.attempts is not None and record.attempts > 1
+        else ""
+    )
     if record.status is ReadStatus.OK:
-        return f"{label} = {record.value}"
+        return f"{label} = {record.value}{tried}"
     # Every non-ok row this command produces carries a detail: the station's
     # own text, the bound reason, or the not-attempted marker.
-    return f"{label}: {record.status.value} ({record.detail})"
+    return f"{label}: {record.status.value} ({record.detail}){tried}"
 
 
 def build_backup(document: BackupDocument, *, path: Path | None, text: str) -> CommandResult:
@@ -1225,6 +1469,17 @@ def require_complete(document: BackupDocument, path: Path | None) -> None:
         return
     message, details = report
     raise BackupIncompleteError(message, details=details)
+
+
+def _notice_warnings(run: _BackupRun | None) -> list[ResultWarning]:
+    """The collection's notices as envelope warnings, in the order decided."""
+    collection = None if run is None else run.collection
+    if collection is None:
+        return []
+    return [
+        ResultWarning(name=name, message=message, details=dict(details))
+        for name, message, details in collection.notices
+    ]
 
 
 def _mismatch_details(collection: _Collection) -> dict[str, object]:
@@ -1313,11 +1568,14 @@ def _work(
     catalog = load_catalog()
     events = StationEventLog()
     station = open_station(settings, capabilities_path=capabilities_path(), on_event=events)
+    backup_run: _BackupRun | None = None
     try:
         backup_run = _BackupRun(plan, catalog, settings=settings)
         backup_run.execute(station, output)
         outcome = build_backup(backup_run.document, path=plan.path, text=backup_run.text)
         collection = backup_run.collection
+        for notice in _notice_warnings(backup_run):
+            outcome.warnings.append(notice)
         if collection is not None and collection.page_mismatch is not None:
             outcome.warn(
                 _PAGE_MISMATCH_EVENT, _PAGE_MISMATCH_MESSAGE, **_mismatch_details(collection)
@@ -1340,7 +1598,13 @@ def _work(
             outcome.ok = False
             outcome.exit_code = _INCOMPLETE_EXIT_CODE
             outcome.warn(_INCOMPLETE_WARNING, message, **details)
-    except BaseException:
+    except BaseException as exc:
+        events.carry_to(exc)
+        # After the station's own events and in addition to them: what the
+        # collection had decided before the failure (a leading read it had to
+        # repeat, a page it could not establish) is part of how the run got
+        # there, and no result is left to say it.
+        carry_warnings(exc, _notice_warnings(backup_run))
         close_quietly(station)
         raise
     return close_after(station, outcome)
@@ -1464,8 +1728,19 @@ def _run_ndjson(
     the process leaves with. A refusal before the station opens produces no
     stream at all, only the error envelope on stderr."""
     stream = NdjsonStream(output.stdout)
+    # The stream carries each event as its own line; this keeps them as well, for
+    # the stderr error envelope - a second channel, and a caller reading only it
+    # must not see a retried run as an unretried one.
+    seen = StationEventLog()
 
     def on_event(name: str, payload: dict[str, object]) -> None:
+        seen(name, payload)
+        stream.event("event", name=name, details=_jsonable(dict(payload)))
+
+    def on_notice(name: str, payload: dict[str, object]) -> None:
+        # The collection's notices: the same `event` line, but kept out of
+        # `seen` - the collection holds them with their own sentences, and
+        # `seen` would publish them under the generic "the station reported".
         stream.event("event", name=name, details=_jsonable(dict(payload)))
 
     def on_start(total: int, resolved: ProgMode) -> None:
@@ -1528,6 +1803,7 @@ def _run_ndjson(
             # The sweep's own events ride the same `event` line the station's
             # do - one shape for a consumer to route on.
             on_event=on_event,
+            on_notice=on_notice,
         )
         station = open_station(settings, capabilities_path=capabilities_path(), on_event=on_event)
         backup_run.execute(station, output)
@@ -1546,9 +1822,13 @@ def _run_ndjson(
         exit_code = _ABORTED_EXIT_CODE
     except ValueError as exc:
         exit_code = USAGE_EXIT_CODE
+        seen.carry_to(exc)
+        carry_warnings(exc, _notice_warnings(backup_run))
         _write_error(usage_report(exc), output)
     except RailctlError as exc:
         exit_code = exit_code_for(exc)
+        seen.carry_to(exc)
+        carry_warnings(exc, _notice_warnings(backup_run))
         _write_error(report_for(exc, command="backup"), output)
     finally:
         if station is not None:

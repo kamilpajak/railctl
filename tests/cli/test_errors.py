@@ -42,6 +42,7 @@ from railctl.errors import (
     AbortedError,
     ConfirmationRequiredError,
     CvVerifyError,
+    DecoderNoAckError,
     DecoderNotRespondingError,
     LinkTimeout,
     PomReadUnsupportedError,
@@ -260,24 +261,27 @@ def test_every_class_in_the_error_tree_gets_a_unique_code():
         (LinkTimeout("x"), True),
         (StationBusyError("x"), True),
         (PortBusy("x"), True),
+        (DecoderNoAckError("x"), True),
         (DecoderNotRespondingError("x"), False),
         (CvVerifyError("x"), False),
         (TrackPowerError("x"), False),
         (UnsupportedCommandError("x"), False),
     ],
 )
-def test_retryable_is_true_for_exactly_three_classes(exc: RailctlError, expected: bool):
+def test_retryable_is_true_for_exactly_four_classes(exc: RailctlError, expected: bool):
     """DecoderNotRespondingError is retryable in feel - retrying a service-mode read is a
     normal thing to do - but not in fact: the station said nothing, and asking again with no
     change of track power or wiring gets the same silence. Only a station that reported BUSY
-    (retry will resolve on its own) or a link that timed out or a port that was busy are true.
+    (retry will resolve on its own) or a link that timed out or a port that was busy are true
+    - and, since it was measured healing on its own, a missing acknowledgement
+    (tests/cli/test_no_ack_retryable.py has that one and its single exception).
     """
     assert report_for(exc, command="cv read").retryable is expected
 
 
-def test_retryable_true_set_is_exactly_link_timeout_station_busy_and_port_busy():
+def test_retryable_true_set_is_exactly_the_four_documented_classes():
     retryable = {k for k in _tree() if report_for(k.__new__(k), command="x").retryable}
-    assert retryable == {LinkTimeout, StationBusyError, PortBusy}
+    assert retryable == {LinkTimeout, StationBusyError, PortBusy, DecoderNoAckError}
 
 
 def test_pom_read_failure_always_suggests_doctor_first():
@@ -530,6 +534,7 @@ def test_run_reports_a_value_error_as_a_usage_refusal():
         "exit_code": USAGE_EXIT_CODE,
         "details": {},
         "suggestions": [],
+        "warnings": [],
     }
 
 

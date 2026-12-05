@@ -1423,6 +1423,106 @@ def _error_classes(root: type[errors.RailctlError]) -> set[type[errors.RailctlEr
     return found
 
 
+#: The `details` keys of an error envelope that are part of the published contract,
+#: per `error.code`: the key, what it says, and - where the set is closed - every value
+#: it can take. A row whose code is not here publishes NO `details` key in the manifest.
+#: Absent rather than empty on purpose: an empty list would claim the error carries no
+#: details at all, and most carry some that nothing has documented yet.
+_ERROR_DETAIL_FIELDS: Final[dict[str, tuple[dict[str, object], ...]]] = {
+    errors.DecoderNoAckError.code: (
+        {
+            "name": errors.NO_ACK_SOURCE_KEY,
+            "summary": (
+                "Who said the decoder did not acknowledge. Neither value is a negative "
+                "answer - both mean the read or write produced nothing, and only a 61 82 "
+                "ever means no. Absent when the raiser recorded no source."
+            ),
+            "values": [
+                {
+                    "value": errors.NO_ACK_SOURCE_STATION,
+                    "summary": "The command station sent 61 13. A telegram was received.",
+                },
+                {
+                    "value": errors.NO_ACK_SOURCE_INFERRED,
+                    "summary": (
+                        "railctl decided it: the station kept answering 61 11 (ready, no "
+                        "result stored) until the wait gave up, and never sent 61 13."
+                    ),
+                },
+            ],
+        },
+        # The one key that changes this row's own two columns. `exit_code` and
+        # `retryable` above are computed from the bare class, which can never
+        # carry a detail, so the instance that answers differently has to be
+        # published here or a caller reading only the manifest is told the
+        # wrong thing about it.
+        {
+            "name": errors.PAGE_PHASE_KEY,
+            "summary": (
+                "Which CV31/CV32 index-page step the missing acknowledgement belongs "
+                "to. Absent when it was the CV read or write itself. An open set: treat "
+                "a value not listed here as the row's default."
+            ),
+            "values": [
+                {
+                    "value": "pre_read",
+                    "summary": (
+                        "Reading the pair as found, before anything was written. "
+                        f"Exit {RETRYABLE_EXIT_CODE}, retryable true, like the row."
+                    ),
+                },
+                {
+                    "value": "select",
+                    "summary": (
+                        "Selecting the requested page. The indexed CV was not written. "
+                        f"Exit {RETRYABLE_EXIT_CODE}, retryable true, like the row."
+                    ),
+                },
+                {
+                    "value": errors.PAGE_PHASE_RESTORE,
+                    "summary": (
+                        "Putting the pair found back. THIS INSTANCE IS EXIT "
+                        f"{DOMAIN_FAILURE_EXIT_CODE}, RETRYABLE "
+                        "FALSE, unlike the row: the index page was not put back, and a "
+                        "rerun would take the page the failed run left selected for the "
+                        "one the decoder started on. Read CV31/CV32 first."
+                    ),
+                },
+            ],
+        },
+        {
+            "name": "attempts",
+            "summary": (
+                "How many attempts stand behind this error, when more than one was made: "
+                "2 after a service-mode operation that railctl ran again once the session "
+                "gap had been waited out, the POM read's own attempt count on the main "
+                "track. Absent after a single attempt. The error stays retryable either "
+                "way; retry a few times, not without end - a CV that still does not "
+                "acknowledge is unknown, not absent."
+            ),
+        },
+        {
+            "name": "ready_streak",
+            "summary": (
+                "Only with no_ack_source inferred: how many times in a row the station "
+                "answered 61 11 before railctl stopped waiting."
+            ),
+        },
+        {
+            "name": "write",
+            "summary": (
+                "Present when a write had already gone out before this error: an object "
+                "{cv, value, state, verified}. On the error of a verification read-back "
+                "it is state written, verified null - the write was sent, and nothing "
+                "read it back; do not assume the CV is unchanged. On a page_phase "
+                "restore error it says what happened to the indexed CV (state not_sent, "
+                "failed or written; an open set)."
+            ),
+        },
+    ),
+}
+
+
 def _class_error_row(klass: type[errors.RailctlError]) -> dict[str, object]:
     # `klass.__new__(klass)` and never `klass(...)`: several of these take required keyword
     # arguments, and nothing here needs an initialised instance - `error_code` and
@@ -1431,12 +1531,16 @@ def _class_error_row(klass: type[errors.RailctlError]) -> dict[str, object]:
     # answering exactly what the running CLI answers, including `StationError`'s inherited 9.
     probe = klass.__new__(klass)
     code = error_code(probe)
-    return {
+    row: dict[str, object] = {
         "code": code,
         "exit_code": errors.exit_code_for(probe),
         "retryable": code in RETRYABLE_CODES,
         "summary": _first_paragraph(klass.__doc__),
     }
+    fields = _ERROR_DETAIL_FIELDS.get(code)
+    if fields:
+        row["details"] = [dict(field) for field in fields]
+    return row
 
 
 def _reserved_error_row(code: str) -> dict[str, object]:
@@ -1536,9 +1640,11 @@ _COMMAND_EXIT_MEANINGS: Final[dict[str, dict[int, str]]] = {
             "decoder family that locks on it); address_set_incomplete (--with-address with "
             "CV1/CV17/CV18/CV29 not all ok in the file); or backup_file (the file is "
             "unreadable or malformed). It can also be one of the programming and station "
-            "failures every CV command inherits - decoder_no_ack, decoder_not_responding, "
-            "short_circuit and the rest - which stop a stage part-way rather than refusing "
-            "it. Ctrl-C is exit 130, and nothing is rolled back"
+            "failures every CV command inherits - decoder_not_responding, short_circuit and "
+            "the rest - which stop a stage part-way rather than refusing it; a "
+            "decoder_no_ack is among them only when it happened while CV31/CV32 were being "
+            f"put back (details.page_phase restore), and exits {RETRYABLE_EXIT_CODE} otherwise. "
+            "Ctrl-C is exit 130, and nothing is rolled back"
         ),
     },
     # 0 is the row this command exists to state out loud. Every other command's

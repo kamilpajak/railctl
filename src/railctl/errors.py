@@ -14,8 +14,8 @@ The distinction this project exists to preserve is between three answers:
 They are three classes with three `error.code` strings because collapsing them is
 exactly how milestone M1 recorded four capabilities as absent when the
 instrument, not the hardware, was at fault. They had three exit codes too (5, 6
-and 7) until 0.3.0, and they no longer do: `LinkTimeout` is the retryable code
-and the other two share the domain-failure code. That was given up deliberately -
+and 7) until 0.3.0, and they no longer do: `LinkTimeout` is one of the retryable
+codes and the other two share the domain-failure code. That was given up deliberately -
 see `railctl/CLAUDE.md` and issue #65 - because `error.code` already carried the
 distinction and a second copy of it in the process status was what made this tool
 publish twenty-one exit codes.
@@ -324,10 +324,63 @@ class ProgrammingError(StationError):
         self.cv = cv
 
 
+#: `DecoderNoAckError.details["no_ack_source"]`: WHO said the decoder did not
+#: acknowledge. Two different events share the class and the code, and until
+#: this key existed they shared one message too - "no acknowledgement from the
+#: decoder (61 13)" - including when no `61 13` had been on the wire at all.
+#:
+#: `station`  - the command station sent `61 13`. A telegram was received.
+#: `inferred` - railctl decided it. The station kept answering `61 11` ("ready",
+#:              with no result stored) until `Timing.service_ready_limit` ran
+#:              out, and the wait loop reads that as a missing acknowledgement.
+#:              No `61 13` was received; this is a conclusion drawn from a count.
+#:
+#: Neither is a negative answer about a capability. Only a `61 82` may produce
+#: `false` anywhere in this project, and both of these stay "unknown" - a
+#: `no_response` row, a doctor check left at `null`. The key separates two kinds
+#: of not-knowing; it does not promote either of them.
+#:
+#: Declared here, beside the class, for the same reason the `CONDITION_*`
+#: strings are: `station/programming.py` writes them and `cli/_meta.py`
+#: publishes them in `railctl schema`, and two spellings would be two contracts.
+NO_ACK_SOURCE_KEY: Final[str] = "no_ack_source"
+NO_ACK_SOURCE_STATION: Final[str] = "station"
+NO_ACK_SOURCE_INFERRED: Final[str] = "inferred"
+NO_ACK_SOURCES: Final[tuple[str, ...]] = (NO_ACK_SOURCE_STATION, NO_ACK_SOURCE_INFERRED)
+
+
 class DecoderNoAckError(ProgrammingError):
-    """The station reported 61 13: no acknowledgement from the decoder."""
+    """No acknowledgement from the decoder: the station reported 61 13, or railctl
+    inferred it from a station that kept answering 61 11 (ready, no result) -
+    details.no_ack_source says which, station or inferred.
+
+    `source` is how a raiser states that. It is optional in the signature only
+    because tests and the manifest builder construct this class bare; every raise
+    in the package passes it, which
+    `tests/station/test_no_ack_provenance.py::test_every_raise_site_in_the_package_states_its_source`
+    checks by reading the source. An error built without one carries no
+    `no_ack_source` key at all - absent, never defaulted, because a default here
+    would be this class guessing which of the two happened.
+    """
 
     code: ClassVar[str] = "decoder_no_ack"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        hint: str | None = None,
+        cv: int | None = None,
+        details: dict[str, object] | None = None,
+        source: str | None = None,
+    ) -> None:
+        super().__init__(message, hint=hint, cv=cv, details=details)
+        if source is not None:
+            if source not in NO_ACK_SOURCES:
+                raise ValueError(
+                    f"{NO_ACK_SOURCE_KEY} must be one of {NO_ACK_SOURCES}, got {source!r}"
+                )
+            self.details = {**self.details, NO_ACK_SOURCE_KEY: source}
 
 
 class ShortCircuitError(ProgrammingError):
@@ -563,7 +616,7 @@ class ConfirmationRequiredError(RailctlError):
 #: on without reading anything is retryable-or-not; which failure it was is
 #: `error.code`.
 EXIT_CODES: Final[dict[type[RailctlError], int]] = {
-    # The three the caller may usefully retry, and exactly these. Kept identical
+    # The four the caller may usefully retry, and exactly these. Kept identical
     # to `cli.result.RETRYABLE_CODES` by
     # `tests/unit/test_exit_codes.py::test_exactly_the_retryable_codes_exit_with_the_retryable_status`,
     # which compares the two sets in both directions - a class added to one and
@@ -571,6 +624,16 @@ EXIT_CODES: Final[dict[type[RailctlError], int]] = {
     LinkTimeout: RETRYABLE_EXIT_CODE,
     StationBusyError: RETRYABLE_EXIT_CODE,
     PortBusy: RETRYABLE_EXIT_CODE,
+    # Joined the set in the release after 0.4.0, on measurement rather than on
+    # feel. "The same invocation may succeed later" is what this code promises,
+    # and for a missing acknowledgement that is the measured behaviour twice
+    # over: a session opened too soon after the previous one answers `61 13`
+    # wholesale and heals with a 3 s wait (docs/probe-results.md, "The session
+    # gap crosses invocations", which already called `retryable: false` wrong),
+    # and a second decoder on this station acknowledges a service-mode read
+    # only about half the time. One instance is excepted - see
+    # `_retry_would_mislead`.
+    DecoderNoAckError: RETRYABLE_EXIT_CODE,
     # A port that was named and is not there. The only "not found" this tool has;
     # a malformed reply is a domain failure, and confusing the two is what made
     # the old 4 contradict the convention it shares a number with.
@@ -592,6 +655,48 @@ EXIT_CODES: Final[dict[type[RailctlError], int]] = {
 UNMAPPED_EXIT_CODE: Final[int] = INTERNAL_EXIT_CODE
 
 
+#: `details["page_phase"]` on an error raised while putting CV31/CV32 back to the
+#: pair found before an indexed read or write (`station/programming.py`,
+#: `PagePhase`). Spelled here as well because `_retry_would_mislead` reads it;
+#: `tests/cli/test_no_ack_retryable.py` ties the two spellings together through
+#: the programmer's own tagging function.
+PAGE_PHASE_KEY: Final[str] = "page_phase"
+PAGE_PHASE_RESTORE: Final[str] = "restore"
+
+
+def _retry_would_mislead(exc: BaseException) -> bool:
+    """Whether running the same invocation again would succeed at the wrong thing.
+
+    One case, and it is `cv write --page` / `cv read --page` on the programming
+    track: the decoder did not acknowledge while CV31/CV32 were being put back to
+    the pair found beforehand. The index page is then NOT as it was found. A
+    rerun reads the pair first - and finds the page this run left selected - so it
+    would restore to THAT, report success, and leave the decoder on a page it was
+    never on before, with nothing left saying so. "Try again" is the wrong advice
+    there; reading the pair is the right one, and the hint already gives it.
+
+    A missing acknowledgement on the CV write ITSELF stays retryable, and that was
+    decided rather than assumed. The retry writes the same absolute value, so it
+    is idempotent - `CvProgrammer._retry_once_for_unknown_gap` has relied on
+    exactly that since the M8 acceptance - and a service-mode write is believed
+    only after its own read-back, so a rerun that exits 0 measured the decoder.
+    What the failed attempt left behind is unknown either way: the write may have
+    reached a decoder whose acknowledgement was missed. The retry does not need
+    to know, and the hint says so.
+
+    Scoped to `DecoderNoAckError` on purpose. `link_timeout` and `station_busy`
+    raised in the same phase carry the same hazard and are still published
+    retryable; that predates this function and is recorded as a finding rather
+    than changed here, where it would move two published exit codes unasked.
+    `tests/cli/test_no_ack_retryable.py` holds both at exit 7, so widening this
+    veto is a decision somebody makes and not a line somebody deletes.
+    """
+    if not isinstance(exc, DecoderNoAckError):
+        return False
+    details = getattr(exc, "details", None) or {}
+    return details.get(PAGE_PHASE_KEY) == PAGE_PHASE_RESTORE
+
+
 def exit_code_for(exc: BaseException) -> int:
     """Most specific mapped exit code for `exc`, or 1 when nothing matches.
 
@@ -600,9 +705,23 @@ def exit_code_for(exc: BaseException) -> int:
     `DOMAIN_FAILURE_EXIT_CODE` through `RailctlError`. That is the design, not an
     omission: the number says whether to retry, and `error.code` says what
     happened.
+
+    The one answer read off the INSTANCE rather than the class is the retryable
+    code: an error whose rerun would mislead (`_retry_would_mislead`) resolves to
+    the domain-failure code instead. The number's whole job is "try again or
+    not", so it has to be true of this failure, not of the class on average.
+    `cli/_errors.report_for` derives `retryable` from the same answer, which is
+    what keeps the two from ever disagreeing inside one envelope.
     """
     for klass in type(exc).__mro__:
         code = EXIT_CODES.get(klass)  # type: ignore[arg-type]
         if code is not None:
+            # Read off the MAP, not off this module's imported constants. The
+            # exit-code canary (`tests/conftest.py`) shifts the map and the
+            # `exit_codes` module after this module bound its own copies, so a
+            # comparison against the bound name is false under the canary and
+            # the veto silently never fires - which is how CI caught it.
+            if code == EXIT_CODES[LinkTimeout] and _retry_would_mislead(exc):
+                return EXIT_CODES[RailctlError]
             return code
     return UNMAPPED_EXIT_CODE

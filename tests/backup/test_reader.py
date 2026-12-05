@@ -554,3 +554,70 @@ def test_an_unanswered_selector_row_says_nothing_about_the_page(tmp_path):
         parsed["summary"]["no_response"] = 2
 
     assert read_backup(_write_mutated(tmp_path, add_silent_selector)).page == (145, 0)
+
+
+def test_a_file_that_does_not_know_its_page_round_trips_saying_so(tmp_path):
+    target = tmp_path / "page-unknown.json"
+    write_backup_to(make_document(page_known=False), target)
+    assert read_backup(target).page_known is False
+
+
+@pytest.mark.parametrize(("answered", "value"), [(32, 1), (31, 16)])
+def test_an_unknown_page_is_not_held_against_the_selector_that_did_answer(
+    tmp_path, answered, value
+):
+    # One selector silent, the other read a non-zero value. `page` is then the
+    # [0, 0] placeholder, not a measurement, so the answering row cannot
+    # "disagree" with it. The first version of the unknown-page file was only
+    # ever tested with the answering selector at 0 - the placeholder's own value.
+    def one_selector_answered(parsed: dict) -> None:
+        parsed["page_known"] = False
+        parsed["page"] = [0, 0]
+        parsed["cvs"].append(
+            {"cv": answered, "name": "index", "status": "ok", "value": value, "source": "catalog"}
+        )
+        parsed["cvs"].append(
+            {
+                "cv": 63 - answered,
+                "name": "index_other",
+                "status": "no_response",
+                "source": "catalog",
+            }
+        )
+        parsed["summary"]["requested"] = 5
+        parsed["summary"]["ok"] = 2
+        parsed["summary"]["no_response"] = 2
+
+    document = read_backup(_write_mutated(tmp_path, one_selector_answered))
+    assert document.page_known is False
+    rows = {record.cv: record for record in document.cvs}
+    assert rows[answered].value == value
+
+
+def test_a_known_page_is_still_checked_against_its_selector_rows(tmp_path):
+    # The exemption is for the placeholder only: `"page_known": true` spelled
+    # out is the same claim as the key's absence.
+    def disagree(parsed: dict) -> None:
+        parsed["page_known"] = True
+        parsed["cvs"].append(
+            {"cv": 32, "name": "index_low", "status": "ok", "value": 1, "source": "catalog"}
+        )
+        parsed["summary"]["requested"] = 4
+        parsed["summary"]["ok"] = 2
+
+    assert "disagree" in _rejection(tmp_path, disagree)
+
+
+def test_a_file_written_before_page_known_existed_reads_as_known(tmp_path):
+    target = tmp_path / "old.json"
+    write_backup_to(make_document(), target)
+    assert "page_known" not in json.loads(target.read_text(encoding="utf-8"))
+    assert read_backup(target).page_known is True
+
+
+def test_a_page_known_that_is_not_a_boolean_is_rejected(tmp_path):
+    def spoil(parsed):
+        parsed["page_known"] = "no"
+
+    with pytest.raises(BackupFileError, match="page_known must be a boolean"):
+        read_backup(_write_mutated(tmp_path, spoil))

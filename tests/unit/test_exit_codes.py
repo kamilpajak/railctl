@@ -92,7 +92,9 @@ def _tree(root: type[RailctlError] = RailctlError) -> set[type[RailctlError]]:
         (ProtocolError("x"), 9),
         (UnsupportedCommandError("x"), 9),
         (UnsupportedFeatureError("x"), 9),
-        (DecoderNoAckError("x"), 9),
+        # Measured healing on a rerun; tests/cli/test_no_ack_retryable.py has the
+        # one instance (the index-page restore) that stays at 9.
+        (DecoderNoAckError("x"), 7),
         (ShortCircuitError("x"), 9),
         (DecoderNotRespondingError("x"), 9),
         (CvVerifyError("x"), 9),

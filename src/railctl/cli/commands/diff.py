@@ -369,6 +369,7 @@ def compare_offline(
     read off `comparison`, so the caller's `is not None` check is the only
     place the two forms are told apart.
     """
+    _require_known_page(other, comparison.other_path)
     page = _require_same_page(comparison, tuple(other.page), source=SOURCE_FILE)
     # Two files of two makes have no one meaning for a CV number to compare
     # under, so the ZIMO names apply only when both files say ZIMO.
@@ -515,6 +516,25 @@ def _name(catalog: Mapping[int, CatalogEntry], cv: int) -> str:
     return entry.slug if entry is not None else ""
 
 
+def _require_known_page(document: BackupDocument, path: object) -> None:
+    """A file whose backup could not read CV31/CV32 has no page to compare on.
+
+    Its `page` is a placeholder (`"page_known": false`), and a diff publishes
+    the page both sides are on. Reporting the placeholder as that page, or
+    quietly taking the other side's, would state a measurement nobody made -
+    so the comparison is refused, with the remedy.
+    """
+    if document.page_known:
+        return
+    raise IndexPageRequiredError(
+        f"{path} does not record which CV31/CV32 index page it was taken on "
+        f'("page_known": false - a selector did not answer during that backup), so '
+        f"there is no page to compare it on",
+        hint="back the decoder up again once CV31 and CV32 both answer, and diff that file",
+        details={"reason": "file_page_unknown", "path": str(path)},
+    )
+
+
 def _require_same_page(comparison: _Comparison, live: tuple[int, ...], *, source: str) -> CvPage:
     """Both sides must be on the CV31/CV32 index page the file was taken on.
 
@@ -523,6 +543,7 @@ def _require_same_page(comparison: _Comparison, live: tuple[int, ...], *, source
     map to different registers on different banks, and comparing them across
     that boundary would report differences that are only a change of subject.
     """
+    _require_known_page(comparison.document, comparison.path)
     recorded = tuple(comparison.document.page)
     if live != recorded:
         subject = (
@@ -624,7 +645,8 @@ def _work(settings: Settings, output: OutputContext, invocation: _Invocation) ->
         events.attach_to(outcome)
         outcome.link = link_info(station, settings)
         outcome.station = station_info(station)
-    except BaseException:
+    except BaseException as exc:
+        events.carry_to(exc)
         close_quietly(station)
         raise
     return close_after(station, outcome)
@@ -658,8 +680,13 @@ def _run_ndjson(settings: Settings, output: OutputContext, invocation: _Invocati
     only the error envelope on stderr, so a consumer must key on `type` and
     never on line position."""
     stream = NdjsonStream(output.stdout)
+    # The stream carries each event as its own line; this keeps them as well, for
+    # the stderr error envelope - a second channel, and a caller reading only it
+    # must not see a retried run as an unretried one.
+    seen = StationEventLog()
 
     def on_event(name: str, payload: dict[str, object]) -> None:
+        seen(name, payload)
         stream.event("event", name=name, details=_jsonable(dict(payload)))
 
     station = None
@@ -692,9 +719,11 @@ def _run_ndjson(settings: Settings, output: OutputContext, invocation: _Invocati
         exit_code = _ABORTED_EXIT_CODE
     except ValueError as exc:
         exit_code = USAGE_EXIT_CODE
+        seen.carry_to(exc)
         _write_error(usage_report(exc), output)
     except RailctlError as exc:
         exit_code = exit_code_for(exc)
+        seen.carry_to(exc)
         _write_error(report_for(exc, command="diff"), output)
     finally:
         if started:
