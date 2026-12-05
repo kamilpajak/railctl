@@ -1347,10 +1347,10 @@ class CvProgrammer:
         except RailctlError as exc:
             # The same clock and the same start a value's `CvResult.elapsed`
             # is measured from, so the time of a read that did not answer
-            # means what the time of one that did means. Set once: an error
-            # that already carries a time was timed nearer to its cause.
-            if exc.elapsed is None:
-                exc.elapsed = self._station.now() - start
+            # means what the time of one that did means. This is the only
+            # place in the codebase that sets it, so there is nothing to
+            # guard against overwriting.
+            exc.elapsed = self._station.now() - start
             raise
 
     def _finish_service_read(

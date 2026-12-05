@@ -1953,3 +1953,15 @@ def test_a_single_read_that_is_not_acknowledged_is_timed_too(bench_factory, monk
     with pytest.raises(DecoderNoAckError) as caught:
         bench.station.programmer.service_read(8)
     assert caught.value.elapsed == pytest.approx(1.8)
+
+
+def test_an_error_carries_no_elapsed_time_until_someone_times_it():
+    """`elapsed` is an attribute the station layer sets, never part of
+    `details`: nothing about the published envelope depends on it. Kept here,
+    beside the reads that set it, and not in tests/unit/test_exit_codes.py -
+    that file is the one the exit-code canary run skips."""
+    from railctl.errors import RailctlError
+
+    assert RailctlError("x").elapsed is None
+    assert DecoderNoAckError("x", cv=8).elapsed is None
+    assert "elapsed" not in RailctlError("x").details
