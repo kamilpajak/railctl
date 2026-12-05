@@ -2894,10 +2894,9 @@ Service-mode reads of this decoder fail about half the time. The measurement tha
 taken **without railctl**, so that railctl's own sequencing could not be the instrument at fault.
 
 *Amended 2026-12-05:* "about half" is the figure for the eight single reads of `CV7` and `CV8`
-in the table below, and for nothing else. Across a whole backup of 80 CVs a first read went
-unacknowledged about one time in six (13, 14 and 12 of 80 in three backups), and the misses
-were not spread evenly: five CVs were unacknowledged in both backups taken without extra
-passes. See "A backup with extra passes read all 80" below.
+in the table below, and for nothing else. In three backups of the 80 curated CVs, 13, 14 and
+12 rows ended the collection unacknowledged, about one in six, and five CVs were among them in
+both backups taken without extra passes. See "A backup with extra passes read all 80" below.
 
 ### The vendor's Windows tool, same station, same settings, two decoders
 
@@ -3018,16 +3017,23 @@ machine (`piko-sm41-h0.json`, `-h1.json`, `-h2.json`, `-h1-run.log`, `-h2-run.lo
 
 h0 is the backup the section above calls "read 67 of 80".
 
-### Without passes: about one first read in six, and not a fresh draw
+### Without passes: about one row in six unacknowledged, five of them twice
 
 h0 left `CV3 5 7 8 36 41 45 57 65 123 190 252 253` unacknowledged, h1 left
 `CV3 5 7 8 10 17 57 58 128 149 251 273 274 287`. h2's collection, before any pass, left
-`CV3 4 8 28 65 125 128 130 138 144 148 273` — 12. So 13, 14 and 12 of 80: a first read went
-unacknowledged about one time in six, not one in two.
+`CV3 4 8 28 65 125 128 130 138 144 148 273` — 12. So 13, 14 and 12 of 80 rows ended the
+collection unacknowledged: about one in six, not one in two. These count rows, not first reads:
+a leading row that answered on a repeat (`CV32` in h1, `CV29` in h2, each on its third session)
+is not among them, so slightly more first reads than that went unanswered.
 
 `CV3`, `CV5`, `CV7`, `CV8` and `CV57` are in both h0 and h1. Two independent draws of 13 and 14
-from 80 would share 2.3 on average; these share 5. In h2 all five answered — `CV5 = 200`,
-`CV7 = 21` and `CV57 = 100` on their first read, `CV3 = 150` and `CV8 = 162` on pass 1.
+from 80 would share 2.3 on average; these share 5, and five or more would be shared by chance
+about one time in twenty (hypergeometric tail, p = 0.045). h2's collection shares 3 with h0
+(`CV3 8 65`; 1.95 expected) and 4 with h1 (`CV3 8 128 273`; 2.1 expected). `CV3` and `CV8` are in
+all three. That is the observation, from one pair of runs and one more; it does not show that
+the misses are tied to particular CVs (see the list at the end). In h2 all five answered —
+`CV5 = 200`, `CV7 = 21` and `CV57 = 100` on their first read, `CV3 = 150` and `CV8 = 162` on
+pass 1.
 
 ### The run with passes
 
@@ -3046,29 +3052,43 @@ session.
 `no_response`.** They were acknowledged on their fifth read.
 
 From the wall-clock stamps of the h2 log: the last row of the collection is at 15:41:53.194, the
-first re-read row at 15:41:59.227, the last at 15:42:47.279 — the four passes, 19 re-reads in
-five sessions, took about 48 s of the 280 s. Inside a session a read took about 1.7 s whether it
-was acknowledged or not (answered rows report `elapsed_ms` 1649–1778; an unacknowledged row
+first re-read row at 15:41:59.227, the last at 15:42:47.279. A row is stamped when its read
+ends, so the four passes — 19 re-reads in five sessions — took about 54 s of the 280 s, from the
+last collection row to the last re-read row (48 s from the first re-read row, which leaves out
+the opening of pass 1's first session). Inside a session a read took about 1.7 s whether it
+was acknowledged or not (answered rows report `elapsed_ms` 1511–1778; an unacknowledged row
 carried no `elapsed_ms` in that build, and the stamps of four such rows are 1.72 s, 1.68 s,
 1.69 s and 1.69 s after the row before). The first row of a session came about 6.1 s after the
 last row of the previous one.
 
 ### CV8 answered on its fourth read, after the plan was made
 
-The four leading reads (`CV31`, `CV32`, `CV29`, `CV8`) are each asked in a session of their own,
-up to three times in these three runs.
+The four leading reads (`CV31`, `CV32`, `CV29`, `CV8`) are each asked in a session of their own:
+once in h0 (the file's note names `main` `17c393b`, where a leading read had no repeat; no log of
+h0 exists), up to three times in h1 and h2 (`backup.singleton_retried` in both logs).
 
-- `CV8` was not acknowledged in its leading reads in any of the three backups. In h2 its three
-  unanswered sessions took 18.2 s (15:38:40.963 to 15:38:59.206), and it answered `162` on pass 1,
-  its fourth read.
+- `CV8` was not acknowledged in its leading reads in any of the three backups: one session in
+  h0, three each in h1 and h2 — seven unanswered leading sessions, and three were not enough both
+  times three were tried. In h2 its three unanswered sessions took 18.2 s (15:38:40.963 to
+  15:38:59.206), and it answered `162` on pass 1, its fourth read. **That fourth read was not a
+  fourth session of its own:** it was the third read inside a session shared with other
+  re-reads (sequence 86, `elapsed_ms` 1658).
 - `CV29` answered on its third session in h2; `CV32` answered on its third session in h1.
+- Leading one-CV sessions as a group, from the two logs: h1 asked `CV31` once, `CV32` three times
+  (two unanswered), `CV29` once and `CV8` three times (all unanswered); h2 asked `CV31` and `CV32`
+  once each, `CV29` three times (two unanswered) and `CV8` three times (all unanswered). That is
+  10 of 16 unanswered, against 13 of 76 (h1) and 11 of 76 (h2) for the first reads made in
+  shared sessions. h2's very first session was also retried by the station layer
+  (`service.session_retried`), which those 16 do not count.
 
 By then h2's set and names had been planned without a manufacturer. The file ended with
 `catalog.family` `"unknown"`, `decoder.manufacturer_id` `162`, 45 vendor CVs read and left
 unnamed, `summary.complete` `true` and exit 0, with the warnings `backup.late_answer_not_applied`
 and `backup.vendor_catalog_withheld` (`late_manufacturer_id: 162`). That a file in that state
 called itself complete is what the branch changed afterwards; this section records what the run
-did.
+did. `piko-sm41-h2.json` itself predates that change: it says `complete: true` and carries no
+planning caveat, and the current reader still reads it as complete. It is not a clean file and
+must not be used as one.
 
 ### The values a pass filled agree with earlier reads
 
@@ -3088,8 +3108,9 @@ did.
 | 273 | 1 | 195 | 195 | — |
 
 A dash is a hole in that backup. Ten of the twelve have a value in an earlier backup and all ten
-agree. `CV8 = 162` agrees with the vendor tool's reads in the section above, and `CV3 = 150` with
-a railctl read made independently of these backups.
+agree. `CV8 = 162` agrees with the vendor tool's one OK read of it (row 1 in the section above)
+and with the railctl run of that section (`CV8=162` among its 53 reads). `CV3 = 150` has nothing
+on file to be compared with: it was a hole in h0 and in h1, and no logged read of it exists.
 
 ### What this does NOT establish
 
@@ -3100,15 +3121,24 @@ a railctl read made independently of these backups.
   and its position in a session, and in the run, were never separated. Five CVs being holes twice
   and then answering does not say those CVs are harder to read.
 - **Not the rate of wrong values.** Every value a pass filled is a single acknowledged read,
-  nothing read it a second time, and twelve agreements do not bound how often a bit-wise read of
+  nothing read it a second time, and eleven agreements do not bound how often a bit-wise read of
   this decoder assembles a wrong value that is then acknowledged. The section above shows that
   invented acknowledgements exist.
-- **Not the cause.** Nothing was varied between the three runs but the software and the hour.
+- **Not the cause.** Nothing was varied deliberately. The runs differ in software, day and hour
+  (h2 also in `--retry-passes 5`), the port was detached from WSL for the vendor tool between h0
+  and h1, and the locomotive's seating on the track between runs was not recorded.
   Everything the section above lists as compatible with the vendor-tool table is compatible with
   these runs too.
 - **Not that waiting helped.** A pass comes later and in a fresh session; whether a CV answers on
   a pass because of the time, the session, or nothing at all was not tested.
 - **Nothing about a sweep of this decoder.** No `--all` run of the PIKO exists. The only measured
   sweep is the reference ZIMO's ("CV1..CV1024 swept" above): 1023 answered, 1 did not.
-- **Not what six leading reads do.** `CV8` answered once, on a fourth read. The larger bound the
-  branch gives `CV29` and `CV8` afterwards has not been run on the bench.
+- **Not what six leading reads do.** `CV8` answered once, on a fourth read, and that read was
+  inside a shared session. No fourth, fifth or sixth one-CV session of `CV8` has ever been run,
+  and one-CV leading sessions went unanswered far more often than reads in shared sessions (10
+  of 16 against about 1 in 6; the section above also has fifteen single reads of `CV8` in a row
+  answering 0 of 15, with its own caveat). The larger bound the branch gives `CV29` and `CV8`
+  afterwards has not been run on the bench, so whether it gets `CV8` before the plan is made, or
+  only costs about 18 s more and ends incomplete as before, is not known.
+- **Not that a second backup does better.** The remedy the tool names for a late `CV8` is to back
+  the decoder up again. `CV8` missed its leading reads in three backups of three.
