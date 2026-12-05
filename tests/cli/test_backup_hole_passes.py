@@ -1560,3 +1560,15 @@ def test_a_leading_read_that_stayed_silent_carries_the_time_of_its_last_ask(monk
         SINGLETON_READS,
         3020,
     )
+
+
+def test_the_published_exit_meaning_states_the_measured_sweep_and_no_more():
+    """`railctl backup --help` and the confirmation question describe the same
+    sweep. The only one measured answered on 1023 of 1024 CVs; "most CV
+    numbers are not implemented" is what that measurement contradicts."""
+    from railctl.cli._meta import _COMMAND_EXIT_MEANINGS
+
+    meaning = _COMMAND_EXIT_MEANINGS["backup"][DOMAIN_FAILURE_EXIT_CODE]
+    assert "1023 of 1024" in meaning
+    assert "most CV numbers" not in meaning
+    assert "NORMALLY" not in meaning

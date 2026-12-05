@@ -1656,10 +1656,11 @@ _COMMAND_EXIT_MEANINGS: Final[dict[str, dict[int, str]]] = {
             "too, under the same code, when CV8 or CV29 answered only on such a pass: its "
             "set was planned without that value, and details.reasons says which "
             "(planned_without_manufacturer, planned_without_cv29; holes for the rest). An --all "
-            "sweep NORMALLY ends here: most CV numbers are not implemented in any decoder, "
-            'and silence and "this CV does not exist" cannot be told apart on this '
-            "hardware, so those rows are no_response and the file is incomplete by "
-            "definition. The file is the product either way. An interrupt is exit 130 and "
+            "sweep ends here whenever one CV stays unacknowledged: silence and "
+            '"this CV does not exist" cannot be told apart on this hardware, so such a '
+            "row is no_response and the file is incomplete. The one sweep measured on "
+            "this bench got an answer from 1023 of 1024 CVs and ended here on the one. "
+            "The file is the product either way. An interrupt is exit 130 and "
             'leaves the partial file carrying "interrupted": true'
         )
     },

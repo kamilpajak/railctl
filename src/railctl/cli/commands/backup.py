@@ -22,9 +22,10 @@ CV inside `_sweep.sweep_bound` instead of the 80 the catalog names, so a
 decoder's undocumented settings land in the file too. Everything else holds -
 the same order, the same page gate, the same three-valued rows - and the file
 says which set it is (`"set": "all"`, `sweep_range`, `source: sweep` on the
-rows no catalog entry names). A sweep NORMALLY ends `backup_incomplete`: most CV numbers are
-not implemented in any decoder, this hardware cannot tell that from silence,
-and nothing here special-cases the sweep to hide it.
+rows no catalog entry names). A sweep ends `backup_incomplete` whenever a CV
+stays unacknowledged, and nothing here special-cases the sweep to hide it:
+the one measured sweep (docs/probe-results.md, "CV1..CV1024 swept") answered
+on 1023 of 1024 CVs and ended incomplete on the one.
 
 Three properties are load-bearing here rather than emergent:
 
@@ -209,9 +210,17 @@ _SWEEP_ESTIMATE_EVENT: Final[str] = "sweep.estimate"
 #: implemented" are indistinguishable on this hardware, the design has no
 #: status for the difference, and inventing one in the exit code would make
 #: every other command's 9 mean less.
+#:
+#: This said "a sweep normally ends incomplete: most CV numbers are not
+#: implemented in any decoder". The only sweep measured on this bench
+#: (docs/probe-results.md, "CV1..CV1024 swept") got an answer from 1023 of
+#: 1024 CVs, so "most" was never measured and that sweep contradicts it. What
+#: the note keeps is what the hardware cannot do, and what that sweep did.
 _SWEEP_EXIT_NOTE: Final[str] = (
-    "a sweep normally ends incomplete: most CV numbers are not implemented in any decoder, and "
-    "this hardware cannot tell that from silence, so they are recorded as no_response - "
+    "a sweep is incomplete whenever a CV stays unacknowledged: a CV the decoder does not "
+    "implement may simply not answer, and this hardware cannot tell that from silence, so the "
+    "row is no_response - unknown, not absent. The one sweep measured on this bench got an "
+    "answer from 1023 of 1024 CVs and ended incomplete on the one - "
     "the file is the product either way"
 )
 
@@ -2198,10 +2207,11 @@ def incomplete_report(
         (r for r in document.cvs if r.status in (ReadStatus.NO_RESPONSE, ReadStatus.ERROR)),
         key=lambda r: r.cv,
     )
-    # Capped, because `--all` changed the size of this list: a curated run has
-    # a handful of holes and naming them all is the report, while a 1024 CV
-    # sweep has hundreds - most CV numbers are not implemented in any decoder -
-    # and inlining those is a multi-kilobyte line on stderr and inside the JSON
+    # Capped, because `--all` changed the possible size of this list: a
+    # curated run has a handful of holes and naming them all is the report,
+    # while a 1024 CV sweep CAN have hundreds (the one measured sweep had one;
+    # no sweep of a decoder that misses reads exists), and inlining those would
+    # be a multi-kilobyte line on stderr and inside the JSON
     # envelope. Nothing is lost by capping: `details` below still carries every
     # number, machine-readable, and so does the file.
     listed = ", ".join(f"CV{r.cv} ({r.status.value})" for r in non_ok[:INCOMPLETE_LIST_MAX])
