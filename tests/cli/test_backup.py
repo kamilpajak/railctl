@@ -1205,12 +1205,13 @@ def test_backup_ndjson_incomplete_run_still_ends_in_a_summary_naming_the_code(
     assert out.exists()
 
 
-def test_backup_ndjson_no_response_line_carries_attempts_and_the_file_row_does_not(
+def test_backup_ndjson_no_response_line_carries_attempts_and_so_does_the_file_row(
     monkeypatch, tmp_path
 ):
     # The design's no_response example line carries "attempts": 3, read off
-    # the error's own details; a silence that recorded no count emits no key,
-    # and the file row never carries one either way.
+    # the error's own details; a silence that recorded no count emits no key.
+    # The file row carries the same count: how hard a hole was looked for is
+    # part of what the hole means to whoever reads the file later.
     out = tmp_path / "attempts.json"
     _install(
         monkeypatch,
@@ -1234,7 +1235,9 @@ def test_backup_ndjson_no_response_line_carries_attempts_and_the_file_row_does_n
     uncounted = next(line for line in lines if line["type"] == "cv" and line["cv"] == 250)
     assert "attempts" not in uncounted
     row = next(r for r in json.loads(out.read_text(encoding="utf-8"))["cvs"] if r["cv"] == 253)
-    assert "attempts" not in row
+    assert row["attempts"] == 3
+    plain = next(r for r in json.loads(out.read_text(encoding="utf-8"))["cvs"] if r["cv"] == 250)
+    assert "attempts" not in plain
 
 
 def test_backup_ndjson_ctrl_c_streams_the_summary_after_the_partial_file(monkeypatch, tmp_path):

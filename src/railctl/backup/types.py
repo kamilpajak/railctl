@@ -57,15 +57,31 @@ class CvRecord:
     writer-side reason for a deliberate skip); it is never invented for an
     `ok` row by the mapping, though nothing forbids one.
 
-    `attempts` is stream-side metadata: how many reads the station tried
-    before giving up, when the error recorded it. The ndjson `cv` line
-    emits it; the file writer emits its explicit keys only, so it never
-    reaches a file row.
+    `attempts` and `retry_pass` are the row's provenance, and both reach the
+    file as OPTIONAL keys - absent from a row that was read once, which is
+    every row of every file written before they existed.
 
-    `retry_pass` is stream-side too: which of a backup's extra passes over
-    its unacknowledged CVs produced this row, counted from 1, and `None` for
-    a row of the normal collection. The ndjson `cv` line emits it as `pass`,
-    and it is what tells a superseding line from a first one.
+    `attempts` is how many reads are known to stand behind the row: the
+    station layer's own repeats when its error recorded them, the sessions of
+    a leading read that was asked again, and one more for each extra pass
+    that re-read the CV. Written (`"attempts"`) when it is more than 1. For a
+    row that ANSWERED it is a lower bound - a result carries no count of the
+    station layer's own repeats.
+
+    `retry_pass` is which of a backup's extra passes over its unacknowledged
+    CVs last produced this row, counted from 1, and `None` for a row of the
+    normal collection. The ndjson stream emits it as `pass` on every re-read
+    line; the file writes `"pass"` only on a row that holds a VALUE, where it
+    means "the pass that accepted this value".
+
+    **A value with a `pass` is a single read.** It was not acknowledged when
+    the CV was first read, it was acknowledged once, later, and that one
+    answer was taken; nothing read it a second time to confirm it. On the one
+    bench run that has such values (docs/probe-results.md, "A backup with
+    extra passes read all 80") every one that an earlier backup also held
+    agreed with it; that is one run, and it does not bound how often a late
+    value is wrong. The same holds for a leading read whose `attempts` is
+    above 1 and that has no `pass`.
     """
 
     cv: int

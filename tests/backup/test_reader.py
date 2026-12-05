@@ -678,3 +678,35 @@ def test_a_file_that_claims_complete_beside_a_planning_caveat_is_rejected(tmp_pa
     target.write_text(json.dumps(parsed), encoding="utf-8")
     with pytest.raises(BackupFileError, match="complete"):
         read_backup(target)
+
+
+# -- provenance keys on a row ----------------------------------------------------
+
+
+def test_a_row_with_provenance_round_trips(tmp_path):
+    late = CvRecord(
+        cv=3, name="accel_rate", status=ReadStatus.OK, value=150, attempts=2, retry_pass=1
+    )
+    retried = CvRecord(cv=29, name="config_flags", status=ReadStatus.OK, value=14, attempts=3)
+    document = make_document(cvs=(late, retried))
+    target = tmp_path / "late.json"
+    write_backup_to(document, target)
+    assert read_backup(target) == document
+
+
+def test_a_row_without_provenance_loads_with_none(tmp_path):
+    """Every file written before the keys existed."""
+    target = tmp_path / "plain.json"
+    write_backup_to(make_document(), target)
+    assert all(
+        (record.attempts, record.retry_pass) == (None, None) for record in read_backup(target).cvs
+    )
+
+
+@pytest.mark.parametrize("key", ["attempts", "pass"])
+@pytest.mark.parametrize("bad", [0, -1, "2", 1.5, True, None])
+def test_a_malformed_provenance_key_is_rejected(tmp_path, key: str, bad: object):
+    def spoil(parsed: dict) -> None:
+        parsed["cvs"][0][key] = bad
+
+    assert key in _rejection(tmp_path, spoil)

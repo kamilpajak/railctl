@@ -6,7 +6,9 @@ The writer is a pure function of the document: the caller supplies
 rules (fixed key order, `cvs` ascending, `indent=2`, LF endings, a trailing
 newline, `ensure_ascii=False`, no top-level key omitted, no `value` key
 unless the row is `ok`). Two runs over an unchanged decoder therefore
-produce byte-identical files once the timestamp is fixed.
+produce byte-identical files once the timestamp is fixed - as long as both
+read every CV the same number of times: a row that took more than one read
+says so (`attempts`, `pass`), and that is a fact about the run.
 
 The reader is deliberately strict, because M10's restore drives writes off
 what it returns: a wrong schema, a missing key, a `value` that disagrees
@@ -107,6 +109,11 @@ _DECODER_KEYS: Final[tuple[str, ...]] = (
 )
 
 _ROW_REQUIRED_KEYS: Final[tuple[str, ...]] = ("cv", "name", "status", "source")
+
+#: The two optional row keys that say how a row came about - see `CvRecord`.
+#: `pass` is spelled as the ndjson stream spells it.
+ATTEMPTS_ROW_KEY: Final[str] = "attempts"
+RETRY_ROW_KEY: Final[str] = "pass"
 
 #: A locomotive address as XpressNet carries it.
 ADDRESS_MIN: Final[int] = 1
@@ -432,6 +439,15 @@ def _cv_row(record: CvRecord) -> dict[str, object]:
     row["source"] = record.source
     if record.detail is not None:
         row["detail"] = record.detail
+    # Provenance, last and only when it says something: a row read once is
+    # the row it always was, key for key, so a file with no repeated read in
+    # it is byte-identical to one written before these keys existed.
+    if record.attempts is not None and record.attempts > 1:
+        row[ATTEMPTS_ROW_KEY] = record.attempts
+    if record.retry_pass is not None and record.value is not None:
+        # The pass that ACCEPTED the value. A hole a pass re-read and left a
+        # hole has no accepted value; its `attempts` already counts the pass.
+        row[RETRY_ROW_KEY] = record.retry_pass
     return row
 
 
@@ -522,6 +538,30 @@ def _records_of(raw: object, path: Path) -> tuple[CvRecord, ...]:
         if detail is not None and not isinstance(detail, str):
             raise BackupFileError(f"{path}: CV {cv}: detail must be a string, got {detail!r}")
         records.append(
-            CvRecord(cv=cv, name=name, status=status, source=source, value=value, detail=detail)
+            CvRecord(
+                cv=cv,
+                name=name,
+                status=status,
+                source=source,
+                value=value,
+                detail=detail,
+                attempts=_optional_count(row, ATTEMPTS_ROW_KEY, cv, path),
+                retry_pass=_optional_count(row, RETRY_ROW_KEY, cv, path),
+            )
         )
     return tuple(records)
+
+
+def _optional_count(row: Mapping[str, object], key: str, cv: int, path: Path) -> int | None:
+    """A row's `attempts` or `pass`: absent in every file written before the
+    keys existed and on every row read once, a positive integer otherwise.
+    Present and anything else is a broken file - `null` included, because the
+    writer says "nothing to report" by leaving the key out."""
+    if key not in row:
+        return None
+    count = row[key]
+    if not _is_int(count) or count < 1:  # type: ignore[operator]
+        raise BackupFileError(
+            f"{path}: CV {cv}: {key} must be a positive integer when present, got {count!r}"
+        )
+    return count  # type: ignore[return-value]

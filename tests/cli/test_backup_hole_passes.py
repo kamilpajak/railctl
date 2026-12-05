@@ -505,12 +505,64 @@ def test_the_human_row_of_a_filled_cv_says_how_many_reads_it_took(monkeypatch, t
     assert f"warning: {HOLES_RETRIED_EVENT}" in result.stdout
 
 
-def test_the_file_format_gains_nothing(monkeypatch, tmp_path):
-    """`attempts` and `pass` are stream-side; a row in the file is what it was."""
-    backup_tests._install(monkeypatch, HoleStation(batch_script={A: _misses(A, 1)}))
+def _file_rows(out) -> dict[int, dict[str, object]]:
+    return {row["cv"]: row for row in json.loads(out.read_text(encoding="utf-8"))["cvs"]}
+
+
+def test_the_file_row_says_which_pass_accepted_a_value_and_after_how_many_reads(
+    monkeypatch, tmp_path
+):
+    """Stream-only until now: the file could not tell a value read first time
+    from one accepted on its third attempt, and it is the file that outlives
+    the run."""
+    backup_tests._install(
+        monkeypatch, HoleStation(batch_script={A: _misses(A, 1), B: _misses(B, 2)})
+    )
+    result, out = _run_json(tmp_path)
+    assert result.exit_code == 0, result.stderr
+    rows = _file_rows(out)
+    assert rows[A] == {
+        "cv": A,
+        "name": rows[A]["name"],
+        "status": "ok",
+        "value": backup_tests.DEFAULT_VALUE,
+        "source": "catalog",
+        "attempts": 2,
+        "pass": 1,
+    }
+    assert (rows[B]["attempts"], rows[B]["pass"]) == (3, 2)
+    # A value read first time carries neither key: the file of a run without
+    # a single repeat is byte for byte what it was.
+    assert set(rows[C]) == {"cv", "name", "status", "value", "source"}
+    # And the reader hands it on, so `restore` and `diff` can see it.
+    records = {record.cv: record for record in read_backup(out).cvs}
+    assert (records[A].attempts, records[A].retry_pass) == (2, 1)
+    assert (records[C].attempts, records[C].retry_pass) == (None, None)
+    # The envelope's result IS the document, so it says the same.
+    assert _rows(result)[A]["pass"] == 1
+
+
+def test_the_file_row_of_a_cv_that_stayed_silent_carries_its_count_and_no_pass(
+    monkeypatch, tmp_path
+):
+    backup_tests._install(monkeypatch, HoleStation(read_errors={A: _no_ack(A)}))
     _, out = _run_json(tmp_path)
-    (row,) = [row for row in json.loads(out.read_text(encoding="utf-8"))["cvs"] if row["cv"] == A]
-    assert set(row) == {"cv", "name", "status", "source", "value"}
+    row = _file_rows(out)[A]
+    assert row["status"] == "no_response"
+    assert row["attempts"] == 1 + HOLE_PASSES
+    # `pass` is the pass that ACCEPTED a value. This row has none.
+    assert "pass" not in row
+
+
+def test_the_file_row_of_a_leading_read_that_needed_several_sessions_says_so(monkeypatch, tmp_path):
+    """Not a pass, but the same question: CV29 answered on its third session
+    in the bench run, and the row should not read like a first-time value."""
+    backup_tests._install(monkeypatch, HoleStation(singleton_script={29: _misses(29, 2)}))
+    result, out = _run_json(tmp_path)
+    assert result.exit_code == 0, result.stderr
+    row = _file_rows(out)[29]
+    assert row["attempts"] == 3
+    assert "pass" not in row
 
 
 # -- a pass that meets something else ---------------------------------------------
