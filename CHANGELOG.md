@@ -69,6 +69,9 @@ All notable changes to this project are documented in this file. The format foll
     (same exit code as any incomplete backup) with every row `ok`, and says why in
     **`details.reasons`** - new on `backup.incomplete` and on the `backup_incomplete`
     error: `"holes"`, `"planned_without_manufacturer"`, `"planned_without_cv29"`.
+    The ndjson `summary` line of an incomplete backup carries the same list as
+    `reasons` (absent on a complete run), and `railctl schema` publishes the values on
+    the `backup_incomplete` and `restore_file_incomplete` rows.
     `backup.late_answer_not_applied` names each decision and its `caveat`, and
     `backup.vendor_catalog_withheld` then carries `late_manufacturer_id`. A sweep's late
     CV29 decided nothing and changes nothing.
@@ -85,7 +88,10 @@ All notable changes to this project are documented in this file. The format foll
     nothing read it a second time to confirm it.
   - **`restore` and these files.** `restore` refuses a file planned without CV8 or CV29
     as incomplete (`restore_file_incomplete`, now with `details.reasons`; the same list
-    is on `restore.file_incomplete`) unless `--allow-incomplete` is given. With it: a
+    is on `restore.file_incomplete`) unless `--allow-incomplete` is given - so
+    **`--allow-incomplete` changed meaning**: it used to waive holes only, and now also
+    waives a set planned without CV8 or CV29; its help, both error summaries and
+    restore's exit meaning say "incomplete" where they said "with holes". With it: a
     late CV29's speed-table rows are written back like any other row on a ZIMO, and on
     any other make the file is refused regardless (the warning used to promise the ZIMO
     ending to every decoder); a late ZIMO CV8's

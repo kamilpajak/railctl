@@ -265,7 +265,7 @@ _SWEEP_EXIT_NOTE: Final[str] = (
 #: therefore into `--format=json`'s `result`, which is the document plus the
 #: path. Issue #53 added that second channel because the envelope has no
 #: `lines` and the question is asked of the FILE long after the run. The
-#: ndjson summary still carries counts, `complete`, the path and the exit code
+#: ndjson summary still carries counts, `complete` (with `reasons` when false), the path and the exit code
 #: only, so a streaming consumer reads the caveat off the file that line names.
 #:
 #: None of that belongs in this string: putting it back here would state a
@@ -2736,9 +2736,18 @@ def _run_ndjson(
             document = backup_run.document if backup_run is not None else None
             complete = bool(document.summary["complete"]) if document is not None else False
             counts = _summary_counts(backup_run)
+            # WHY, for a consumer that reads stdout alone: a file planned
+            # without CV8 or CV29 is `complete: false` beside zero holes.
+            # Present only when a document says it is incomplete - absent on
+            # a complete run, and absent when the run died before there was
+            # a document, where the reasons are not known rather than none.
+            reasons: dict[str, object] = {}
+            if document is not None and document.incomplete_reasons:
+                reasons["reasons"] = list(document.incomplete_reasons)
             stream.summary(
                 **counts,
                 complete=complete,
+                **reasons,
                 path=None if written is None else str(written),
                 exit_code=exit_code,
             )

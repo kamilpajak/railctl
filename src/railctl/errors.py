@@ -471,11 +471,15 @@ class IndexPageRequiredError(ProgrammingError):
 
 
 class BackupIncompleteError(StationError):
-    """A backup run finished, but the file it wrote has holes.
+    """A backup run finished, but the file it wrote is incomplete: it has
+    holes, or its set was planned without CV8 or CV29 (details.reasons says
+    which).
 
-    Raised AFTER the partial file is written - the file is the product, and
+    Raised AFTER the file is written - the file is the product, and
     this exit code is the honest label on it. `summary.complete` is false
-    exactly when a `no_response` or `error` row exists; a `skipped` row is a
+    when a `no_response` or `error` row exists, and also when every row is
+    `ok` but CV8 or CV29 answered only on an extra pass, after the set had
+    been planned without it; a `skipped` row is a
     recorded decision, not a hole, and never raises this. No row in
     `EXIT_CODES`: like its `StationError` parent it resolves to the base 9.
     """
@@ -526,7 +530,9 @@ class AddressSetIncompleteError(RailctlError):
 
 
 class RestoreFileIncompleteError(RailctlError):
-    """`restore` was handed a file with holes, and nobody said that was intended.
+    """`restore` was handed an incomplete file - one with holes, or one whose
+    set was planned without CV8 or CV29 (details.reasons says which) - and
+    nobody said that was intended.
 
     Distinct from `BackupIncompleteError`, which labels a file this tool has
     just WRITTEN: this one refuses to write a decoder FROM such a file. The

@@ -1024,6 +1024,8 @@ def test_ndjson_ends_a_late_cv8_as_incomplete_with_the_reason(monkeypatch, tmp_p
     assert summary["no_response"] == 0
     assert summary["complete"] is False
     assert summary["exit_code"] == DOMAIN_FAILURE_EXIT_CODE
+    # stdout alone: `complete: false` beside zero holes would explain nothing.
+    assert summary["reasons"] == [CAVEAT_PLANNED_WITHOUT_MANUFACTURER]
     envelope = backup_tests._stderr_envelope(result)
     assert envelope["code"] == "backup_incomplete"
     assert envelope["details"]["reasons"] == [CAVEAT_PLANNED_WITHOUT_MANUFACTURER]
@@ -1618,3 +1620,59 @@ def test_the_published_exit_meaning_states_the_measured_sweep_and_no_more():
     assert "1023 of 1024" in meaning
     assert "most CV numbers" not in meaning
     assert "NORMALLY" not in meaning
+
+
+# -- review: the reasons are published, and "incomplete" no longer means "holes" ------------------
+
+
+def test_the_ndjson_summary_of_an_ordinary_hole_names_its_reason(monkeypatch, tmp_path):
+    backup_tests._install(monkeypatch, HoleStation(read_errors={A: _no_ack(A)}))
+    result, _ = _run_ndjson(tmp_path)
+    summary = backup_tests._ndjson_lines(result.stdout)[-1]
+    assert summary["complete"] is False
+    assert summary["reasons"] == ["holes"]
+
+
+def test_the_ndjson_summary_of_a_complete_run_carries_no_reasons_key(monkeypatch, tmp_path):
+    """Absent, not empty: the line of a complete run is what it was."""
+    backup_tests._install(monkeypatch, HoleStation())
+    result, _ = _run_ndjson(tmp_path)
+    summary = backup_tests._ndjson_lines(result.stdout)[-1]
+    assert summary["complete"] is True
+    assert "reasons" not in summary
+
+
+@pytest.mark.parametrize("code", ["backup_incomplete", "restore_file_incomplete"])
+def test_schema_publishes_every_reason_an_incomplete_file_can_give(code):
+    """`details.reasons` is what a caller routes on, so `railctl schema` lists
+    its values - built from the constants `incomplete_reasons` is built from,
+    and checked here against a document that gives every one of them."""
+    from railctl.backup import INCOMPLETE_HOLES, INCOMPLETE_INTERRUPTED, PLANNING_CAVEAT_CODES
+    from railctl.cli._meta import error_codes
+
+    row = next(row for row in error_codes() if row["code"] == code)
+    (field,) = [field for field in row["details"] if field["name"] == "reasons"]
+    published = {value["value"] for value in field["values"]}
+    assert published == {INCOMPLETE_HOLES, INCOMPLETE_INTERRUPTED, *PLANNING_CAVEAT_CODES}
+    assert all(value["summary"] for value in field["values"])
+
+
+def test_no_published_text_still_equates_incomplete_with_holes():
+    """A file with every row `ok` is incomplete when it was planned without
+    CV8 or CV29, and restore refuses it. The error summaries, the flag's help
+    and restore's exit meaning said "a file with holes"."""
+    from railctl.cli._meta import (
+        _COMMAND_EXIT_MEANINGS,
+        RESTORE_ALLOW_INCOMPLETE_OPT,
+        error_codes,
+    )
+
+    rows = {row["code"]: row for row in error_codes()}
+    for code in ("backup_incomplete", "restore_file_incomplete"):
+        summary = rows[code]["summary"]
+        assert "planned without" in summary, summary
+        assert "details.reasons" in summary, summary
+    assert "planned without" in RESTORE_ALLOW_INCOMPLETE_OPT.help
+    meaning = _COMMAND_EXIT_MEANINGS["restore"][DOMAIN_FAILURE_EXIT_CODE]
+    assert "the file has holes and" not in meaning
+    assert "planned without" in meaning
