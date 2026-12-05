@@ -108,6 +108,7 @@ from railctl.cli._meta import (
     BACKUP_ALL_OPT,
     BACKUP_FORCE_OPT,
     BACKUP_HOLES_RETRIED_EVENT,
+    BACKUP_LATE_ANSWER_EVENT,
     BACKUP_MODE_OPT,
     BACKUP_NOTE_OPT,
     BACKUP_OUT_OPT,
@@ -170,6 +171,7 @@ from railctl.station import (
     CvSpec,
     ProgMode,
 )
+from railctl.station.programming import BATCH_ENDING_ERRORS
 from railctl.station.types import INDEXED_CV_RANGE
 from railctl.xbus.cv import MAX_CV_DIRECT, MAX_CV_EXT, MAX_CV_Z21
 
@@ -317,11 +319,19 @@ SINGLETON_READS: Final[int] = 3
 #: CV asked exactly as often as a leading one (`SINGLETON_READS`). A third
 #: would fill one or two more; that is what the option is for.
 #:
-#: What it costs is bounded by the holes, not by the set. A pass reads each
-#: remaining hole once, `SERVICE_BATCH_SIZE` to a session, so it is one read
-#: per hole plus one session gap per group: at the rates measured on this
-#: bench (1.86 s per CV inside a group, a 3.0 s gap) the 14 + 7 re-reads above
-#: are about 50 s on top of a backup measured at about three. A CV that never
+#: What it costs follows the holes. A pass reads each remaining hole once,
+#: `SERVICE_BATCH_SIZE` to a session, so it is one read per hole plus one
+#: session gap per group: at the rates measured on this bench (1.86 s per CV
+#: inside a group, a 3.0 s gap) the 14 + 7 re-reads above are about 50 s on
+#: top of a backup measured at about three. The bound is therefore the set
+#: itself: a run in which most CVs are not acknowledged re-reads most of them
+#: on every pass and takes up to `passes + 1` times as long - which the
+#: option's help and the sweep's question both say. Two cases that would hit
+#: that bound for nothing are cut off before the first pass: a run in which
+#: not one CV answered (no decoder that acknowledges half its reads looks
+#: like that; an empty or unseated programming track does), and a collection
+#: that itself ended on a bench fault (see `_Collection._retry_holes`).
+#: A CV that never
 #: acknowledges (CV100 on the reference ZIMO, "CV100 does not acknowledge,
 #: reproducibly") costs one read and one gap per pass - about 10 s for the two
 #: - and is a hole afterwards exactly as before: the passes cannot tell it
@@ -349,12 +359,17 @@ HOLES_RETRIED_EVENT: Final[str] = BACKUP_HOLES_RETRIED_EVENT
 #: Said when CV29 or CV8 answered only on an extra pass. The value is recorded;
 #: what the run had already decided without it is NOT decided again, and this
 #: is the warning that says so.
-LATE_ANSWER_EVENT: Final[str] = "backup.late_answer_not_applied"
+LATE_ANSWER_EVENT: Final[str] = BACKUP_LATE_ANSWER_EVENT
 
 #: `details.stopped` of `HOLES_RETRIED_EVENT` when a pass came back with CVs
 #: nothing was sent for and no error of its own to blame - a session that
 #: would not close, which the station layer reports as an event, not on a CV.
 _STOPPED_NOT_ATTEMPTED: Final[str] = "not_attempted"
+
+#: `details.stopped` when no pass was made because not one CV of the run had
+#: answered. Zero answers is not the half-the-time decoder the passes exist
+#: for, and re-reading everything would only multiply the run's length.
+STOPPED_NOTHING_ANSWERED: Final[str] = "nothing_answered"
 
 #: The two leading CVs an extra pass may fill, and the name of the decision
 #: each one had driven (`details.answers[].decided` of `LATE_ANSWER_EVENT`).
@@ -491,6 +506,19 @@ class _SweepReporter:
             self._say(
                 f"sweep: {self._done} of {self._total} CVs read in {format_duration(elapsed)}"
             )
+
+    def pass_starting(self, number: int, most: int, count: int) -> None:
+        """An extra pass over the unacknowledged CVs is about to read `count`
+        of them. Said in every format, like the revised estimate and for the
+        same reason: every "about X left" line above counted one read per CV,
+        the passes come on top of that, and a run started with `--yes` never
+        saw the question that mentions them. The rate is the one this run has
+        observed; the re-reads are not counted into the progress total."""
+        more = estimate_seconds(count, self._rate()) if self._done else estimate_seconds(count)
+        self._say(
+            f"sweep: pass {number} of at most {most} over {count} unacknowledged "
+            f"{'CV' if count == 1 else 'CVs'}, about {format_duration(more)} more"
+        )
 
     def _revise(self) -> None:
         """The up-front estimate replaced by the observed rate, once.
@@ -879,10 +907,20 @@ class _Collection:
         on_cv: Callable[[CvRecord, CvResult | None], None] | None = None,
         on_notice: Callable[[str, dict[str, object]], None] | None = None,
         hole_passes: int = HOLE_PASSES,
+        on_pass: Callable[[int, int, int], None] | None = None,
     ) -> None:
         self._station = station
         #: The bound on the extra passes; 0 makes none.
         self._hole_passes = hole_passes
+        #: Told when an extra pass is about to start: its number, the bound,
+        #: and how many CVs it will read. The sweep's stderr line.
+        self._on_pass = on_pass
+        #: The code of whatever ended a read group of the collection early - a
+        #: short circuit, a busy station, a dead link - or the not-attempted
+        #: marker when CVs came back unsent with no error to name. `None`
+        #: while every group ran to its end. The extra passes are not made on
+        #: top of it: see `_retry_holes`.
+        self._bench_fault: str | None = None
         #: The CVs whose row is `no_response` BECAUSE no acknowledgement came -
         #: the only rows an extra pass may ask about again. A row that is
         #: `no_response` for total silence is not in here, nor is anything
@@ -1037,21 +1075,51 @@ class _Collection:
 
         CV29 and CV8 do get their chance, and when one answers late the value
         is RECORDED and nothing is re-planned - see `_note_late_answers`.
+
+        Two runs get no pass at all, and the summary says which
+        (`passes: 0`, `details.stopped`, the holes under `not_reread`):
+
+        - A collection that itself ended a read group on a bench fault. The
+          station layer stops opening sessions after a short circuit, a busy
+          station, a dead link or a session that would not close, because a
+          fresh one "only buries the fault under copies of its own
+          consequences" (`Programming.cv_read_many`). A pass is a fresh
+          session, so the same rule holds here. What this cannot see is a
+          close failure after the LAST group with every CV read: that is a
+          station event and marks no CV. A pass then opens one session, meets
+          the busy station, and ends as `stopped`.
+        - A run in which not one CV answered. That is not a decoder that
+          acknowledges half its reads; it is an empty track or an unseated
+          decoder, and the passes would multiply the whole run for nothing.
         """
         if self.mode is not ProgMode.SERVICE or self._hole_passes <= 0:
             return
         pending = sorted(cv for cv in self._unacknowledged if cv not in PAGE_SELECTOR_CVS)
         if not pending:
             return
-        retried = list(pending)
+        refusal = self._bench_fault
+        if refusal is None and not any(
+            record.status is ReadStatus.OK for record in self.records.values()
+        ):
+            refusal = STOPPED_NOTHING_ANSWERED
+        if refusal is not None:
+            self._note_holes_retried(
+                0, holes=pending, filled=[], failed=[], silent=set(), stopped=refusal
+            )
+            return
+        holes = list(pending)
         filled: list[_Fill] = []
         failed: list[tuple[int, str]] = []
+        #: The CVs a pass really did read again and got no acknowledgement for.
+        silent: set[int] = set()
         stopped: str | None = None
         passes = 0
         try:
             while pending and passes < self._hole_passes and stopped is None:
                 passes += 1
-                pending, stopped = self._hole_pass(passes, pending, filled, failed)
+                if self._on_pass is not None:
+                    self._on_pass(passes, self._hole_passes, len(pending))
+                pending, stopped = self._hole_pass(passes, pending, filled, failed, silent)
         except KeyboardInterrupt:
             stopped = AbortedError.code
             raise
@@ -1061,7 +1129,7 @@ class _Collection:
             # abort carries this beside them.
             self._note_late_answers(filled)
             self._note_holes_retried(
-                passes, retried=retried, filled=filled, failed=failed, stopped=stopped
+                passes, holes=holes, filled=filled, failed=failed, silent=silent, stopped=stopped
             )
 
     def _hole_pass(
@@ -1070,9 +1138,11 @@ class _Collection:
         cvs: list[int],
         filled: list[_Fill],
         failed: list[tuple[int, str]],
+        silent: set[int],
     ) -> tuple[list[int], str | None]:
         """One pass over `cvs`. Returns the CVs still owed a read and, when the
-        pass met something other than a missing acknowledgement, its code."""
+        pass met something other than a missing acknowledgement, its code.
+        `silent` gains every CV this pass read and got no acknowledgement for."""
         still: list[int] = []
         stopped: str | None = None
         unreached = False
@@ -1090,6 +1160,7 @@ class _Collection:
             elif isinstance(outcome.error, DecoderNoAckError):
                 self._supersede(cv, number, error=outcome.error)
                 still.append(cv)
+                silent.add(cv)
             else:
                 code = type(outcome.error).code
                 failed.append((cv, code))
@@ -1165,7 +1236,18 @@ class _Collection:
 
         One thing does follow the row, because it is a statement of what was
         read and not a plan: the `decoder` block is built from the rows when
-        the document is assembled, so a late CV8 is in it.
+        the document is assembled, so a late CV8 is in it. That makes
+        `catalog.family: "unknown"` beside a `decoder.manufacturer_id` a
+        DEFINED combination - "CV8 answered after the rows were named" - and
+        it has one consequence the warning must state rather than leave to be
+        found: `restore` passes its identity gate on such a file, and it then
+        decides what to write from the decoder's LIVE CV8 and the CV number,
+        never from the `source` label a row carries. On a ZIMO the rows this
+        run recorded unnamed are therefore written back as ZIMO's CVs without
+        `--include-sweep`. Nothing guessed is written - every value was read
+        from this decoder, and the gate has matched its make, type and serial
+        - but the label does not hold them back, and saying it did would be
+        the lie.
         """
         answers: list[dict[str, object]] = []
         parts: list[str] = []
@@ -1180,7 +1262,9 @@ class _Collection:
                     f"CV{cv} = {value} answered on pass {fill.number}, after the rows had "
                     f"been named for a decoder of unknown make: the names and sources stay "
                     f'as they are and catalog.family stays "unknown", while the decoder '
-                    f"block, which is built from the rows, does carry the value"
+                    f"block, which is built from the rows, does carry the value - so restore "
+                    f"accepts this file, and it goes by the decoder's live CV8, not by a "
+                    f"row's source label"
                 )
             elif self._sweep_to is None:
                 parts.append(
@@ -1207,25 +1291,46 @@ class _Collection:
         self,
         passes: int,
         *,
-        retried: list[int],
+        holes: list[int],
         filled: list[_Fill],
         failed: list[tuple[int, str]],
+        silent: set[int],
         stopped: str | None,
     ) -> None:
+        """The one summary of the passes. `holes` is every CV that was owed a
+        re-read, and each of them lands in exactly one list:
+
+        - `filled`: a pass got a value;
+        - `unanswered`: a pass READ it again and again got no acknowledgement;
+        - `failed`: its re-read met something else (a short, a busy station);
+        - `not_reread`: no pass asked for it - the pass ended ahead of it, or
+          no pass was made at all.
+
+        The last two are not second silences, and a warning that counted them
+        as "still did not answer" would state a measurement nobody took.
+        """
         # In CV order, like every other list here: one pass fills in that
         # order already, but two passes interleave.
         filled = sorted(filled)
         got = [fill.cv for fill in filled]
-        missed = [cv for cv in retried if cv not in got]
+        broke = {cv for cv, _ in failed}
+        rest = [cv for cv in holes if cv not in got and cv not in broke]
+        unanswered = [cv for cv in rest if cv in silent]
+        not_reread = [cv for cv in rest if cv not in silent]
         details: dict[str, object] = {
             "passes": passes,
             "max_passes": self._hole_passes,
-            "retried": retried,
+            # Handed to a pass. With no pass made, nothing was.
+            "retried": list(holes) if passes else [],
             "filled": [
                 {"cv": fill.cv, "pass": fill.number, "attempts": fill.attempts} for fill in filled
             ],
-            "unanswered": [{"cv": cv, "attempts": self.records[cv].attempts or 1} for cv in missed],
+            "unanswered": [
+                {"cv": cv, "attempts": self.records[cv].attempts or 1} for cv in unanswered
+            ],
         }
+        if not_reread:
+            details["not_reread"] = not_reread
         if failed:
             details["failed"] = [{"cv": cv, "code": code} for cv, code in failed]
         if stopped is not None:
@@ -1237,17 +1342,50 @@ class _Collection:
                 text += f" and {len(cvs) - INCOMPLETE_LIST_MAX} more"
             return text
 
+        count = f"{len(holes)} {'CV was' if len(holes) == 1 else 'CVs were'} not acknowledged"
+        if passes == 0:
+            if stopped == STOPPED_NOTHING_ANSWERED:
+                why = (
+                    "not one CV of this run answered, which is not a decoder that "
+                    "acknowledges some of its reads - more likely nothing is seated on the "
+                    f"programming track - and {self._hole_passes} more "
+                    f"{'pass' if self._hole_passes == 1 else 'passes'} over all of them would "
+                    "only lengthen the run"
+                )
+            else:
+                why = (
+                    f"the collection itself ended a group of reads early ({stopped}), and "
+                    f"another service session on top of that fault would only repeat it"
+                )
+            self._notice(
+                HOLES_RETRIED_EVENT,
+                f"{count} and none was read again ({listed(not_reread)}): {why}. They stay "
+                f"no_response - unknown, not absent",
+                details,
+            )
+            return
         message = (
-            f"{len(retried)} {'CV was' if len(retried) == 1 else 'CVs were'} not acknowledged "
-            f"and read again, sharing service sessions as the first reads did, in {passes} extra "
-            f"{'pass' if passes == 1 else 'passes'} of at most {self._hole_passes}: "
+            f"{count} and read again, sharing service sessions as the first reads did, in "
+            f"{passes} extra {'pass' if passes == 1 else 'passes'} of at most "
+            f"{self._hole_passes}: "
         )
         message += f"{len(got)} answered ({listed(got)})" if got else "none answered"
-        if missed:
+        if unanswered:
             message += (
-                f", and {len(missed)} still did not ({listed(missed)}) and stay no_response "
-                f"- a CV that never acknowledges a read looks exactly like this, so they are "
-                f"unknown, not absent"
+                f", and {len(unanswered)} still did not ({listed(unanswered)}) and stay "
+                f"no_response - a CV that never acknowledges a read looks exactly like this, "
+                f"so they are unknown, not absent"
+            )
+        if broke:
+            message += (
+                f". {len(broke)} met a different failure when read again "
+                f"({listed(sorted(broke))}) and keep the row the collection gave them"
+            )
+        if not_reread:
+            message += (
+                f". {len(not_reread)} {'was' if len(not_reread) == 1 else 'were'} not read "
+                f"again ({listed(not_reread)}): the passes ended before reaching them, so "
+                f"their rows are the collection's own"
             )
         if stopped is not None:
             message += (
@@ -1377,8 +1515,15 @@ class _Collection:
         reads ZIMO's CVs, because the decoder may well be one and a backup
         that dropped them would lose data on a guess, but it names none of
         them: those rows are `cv0251`-style and marked `sweep`, the shape a
-        value nothing documents already has, so `restore` will not write them
-        back without `--include-sweep`.
+        value nothing documents already has.
+
+        What keeps such a file from being written back is NOT that label:
+        `restore` never reads a row's `source`. It is the `decoder` block,
+        which carries no `manufacturer_id` when CV8 never answered, so
+        restore's identity gate refuses the whole file. When CV8 answers on a
+        later pass (`late_manufacturer_id`) the block does carry it, the gate
+        passes, and restore decides per CV from the decoder's live CV8 - see
+        `_note_late_answers`, where that is said to the operator.
         """
         self.manufacturer_id = outcome.value
         zimo = is_zimo(self.manufacturer_id)
@@ -1505,7 +1650,21 @@ class _Collection:
             record = dataclasses.replace(record, attempts=read.sessions)
         if isinstance(read.error, DecoderNoAckError):
             self._unacknowledged.add(read.cv)
+        self._note_bench_fault(outcome)
         self._record(record, read.result)
+
+    def _note_bench_fault(self, outcome: CvReadOutcome) -> None:
+        """Remember that the collection met something no later session can
+        survive. Either mark is enough: the error the station layer ends a
+        batch on, or a CV it handed back unsent - which is how the CVs behind
+        that error, and the ones behind a session that would not close, come
+        back. The first code is kept; it is the cause, the rest its wake."""
+        if self._bench_fault is not None or outcome.result is not None:
+            return
+        if outcome.error is None:
+            self._bench_fault = _STOPPED_NOT_ATTEMPTED
+        elif isinstance(outcome.error, BATCH_ENDING_ERRORS):
+            self._bench_fault = type(outcome.error).code
 
     def _record(self, record: CvRecord, result: CvResult | None) -> None:
         if result is not None and self.encoding is None:
@@ -1522,6 +1681,7 @@ class _Collection:
         def record(outcome: CvReadOutcome) -> None:
             if isinstance(outcome.error, DecoderNoAckError):
                 self._unacknowledged.add(outcome.spec.cv)
+            self._note_bench_fault(outcome)
             self._record(record_for(outcome, source=named[outcome.spec.cv][1]), outcome.result)
 
         def progress(update: tuple[int, int, CvReadOutcome]) -> None:
@@ -1675,6 +1835,7 @@ class _BackupRun:
             on_cv=self._cv_callback(),
             on_notice=self._on_notice,
             hole_passes=plan.hole_passes,
+            on_pass=None if self._reporter is None else self._reporter.pass_starting,
         )
         self.collection = collection
         try:
@@ -1960,8 +2121,10 @@ def zimo_withheld_report(collection: _Collection) -> tuple[str, dict[str, object
             f"CV8 answered only on a later pass over the unacknowledged CVs (it reads "
             f"{late}), after this run had named its rows for a decoder of unknown make. "
             f"ZIMO's catalog names were not applied and are not applied now: {listed} are "
-            f"recorded unnamed (source sweep); back it up again for a file named for this "
-            f"decoder",
+            f"recorded unnamed (source sweep). That label does not hold them back: the "
+            f"decoder block carries the late CV8, so restore accepts this file and decides "
+            f"each CV from the decoder's live CV8 - on a ZIMO it writes these as ZIMO's CVs "
+            f"without --include-sweep. Back it up again for a file named for this decoder",
             details,
         )
     if manufacturer is None:

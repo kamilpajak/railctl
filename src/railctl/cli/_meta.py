@@ -910,6 +910,9 @@ BACKUP_RETRY_PASSES_MAX: Final[int] = 5
 #: The warning that summarises the passes. Named here because the option's
 #: help quotes it, and `commands/backup.py` emits it under this same constant.
 BACKUP_HOLES_RETRIED_EVENT: Final[str] = "backup.holes_retried"
+#: Said when CV29 or CV8 answered only on an extra pass; named here for the
+#: same reason.
+BACKUP_LATE_ANSWER_EVENT: Final[str] = "backup.late_answer_not_applied"
 #: This row's help is also where `railctl schema` documents how the ndjson
 #: stream supersedes a row: the manifest publishes command and option help and
 #: nothing about stream lines, so the rule rides on the option that causes it.
@@ -919,7 +922,11 @@ BACKUP_RETRY_PASSES_OPT = Option(
         f"how many extra passes re-read the CVs that were not acknowledged, 0 to "
         f"{BACKUP_RETRY_PASSES_MAX}; 0 turns them off. Programming track only. A CV that "
         f"answers on a pass is filled in, one that never does stays no_response, and the "
-        f"{BACKUP_HOLES_RETRIED_EVENT} warning lists both. In ndjson every re-read is one "
+        f"{BACKUP_HOLES_RETRIED_EVENT} warning lists both; a CV29 or CV8 that answers only "
+        f"on a pass is recorded and re-plans nothing, which "
+        f"{BACKUP_LATE_ANSWER_EVENT} says. Each pass re-reads every CV still "
+        f"unacknowledged, so a run in which most are takes up to passes + 1 times as long; "
+        f"no pass is made when nothing answered at all. In ndjson every re-read is one "
         f"more cv line for a CV already reported, carrying pass and attempts: the last cv "
         f"line of a CV is the row in the file, and the lines without pass are the planned "
         f"total"

@@ -16,7 +16,17 @@ All notable changes to this project are documented in this file. The format foll
   to 2 extra passes over the CVs that ended `no_response` because no acknowledgement
   came, re-reading only those, in the same shared service sessions as the first reads.
   `--retry-passes` takes 0 to 5; 0 turns the passes off. At one read in two, 14 holes
-  become about 7 and then 3 or 4, for roughly 50 s more.
+  become about 7 and then 3 or 4, for roughly 50 s more. Each pass re-reads every CV
+  still unacknowledged, so the bound is the set: a run in which most CVs are not
+  acknowledged takes up to passes + 1 times as long.
+  - **Two runs get no pass at all**, and `backup.holes_retried` then says `passes: 0`
+    with the reason in `stopped` and the holes under `not_reread`. One in which not one
+    CV answered (`stopped: "nothing_answered"`): that is an empty or unseated
+    programming track, not a decoder that acknowledges half its reads. And one whose
+    collection itself ended a group of reads on a bench fault - a short circuit, a busy
+    station, a dead link, a session that would not close (`stopped` is that code, or
+    `"not_attempted"`): the station layer opens no further session after those, and a
+    pass would be one.
   - **What is not asked again:** a row that is `no_response` for total silence, an
     `error` row, a `skipped` row, the CVs of an unknown index page - and CV31/CV32
     themselves, whose late answer could only turn a file "complete" with its indexed CVs
@@ -29,6 +39,8 @@ All notable changes to this project are documented in this file. The format foll
     `max_passes`, `retried`, `filled` (`cv`, `pass`, `attempts`) and `unanswered` (`cv`,
     `attempts`), plus `failed` and `stopped` when a pass met something other than a
     missing acknowledgement - which ends the passes and leaves the rows as they were.
+    `unanswered` holds only CVs a pass really read again; one whose re-read met another
+    failure is under `failed` alone, and one no pass reached is under `not_reread`.
   - **The ndjson stream may now report a CV more than once.** Every re-read is one more
     `cv` line for a CV already reported, carrying `pass` (from 1) and `attempts`. The
     last `cv` line of a CV is the row the file holds; the lines without `pass` are still
@@ -39,10 +51,15 @@ All notable changes to this project are documented in this file. The format foll
     speed-table CVs stay in the file. `backup.late_answer_not_applied` names each
     decision, and `backup.vendor_catalog_withheld` then carries `late_manufacturer_id`
     instead of saying CV8 did not answer. The `decoder` block is built from the rows, so
-    it does carry a late CV8.
+    it does carry a late CV8 - `catalog.family: "unknown"` beside a
+    `decoder.manufacturer_id` means exactly this. `restore` therefore accepts such a
+    file, and it decides each CV from the decoder's live CV8, not from a row's `source`:
+    on a ZIMO the rows recorded unnamed (`source: "sweep"`) are written back as ZIMO's
+    CVs without `--include-sweep`; on another make they are skipped. Both warnings say so.
   - The `railctl/backup/v1` file is unchanged: no new key, and `attempts` and `pass` stay
-    out of it. An `--all` sweep gets the passes too, and its confirmation question says
-    they can lengthen the run.
+    out of it. An `--all` sweep gets the passes too: its confirmation question says they
+    can lengthen the run, and each pass announces itself on stderr (`sweep: pass 1 of at
+    most 2 over N unacknowledged CVs, about ... more`), so a `--yes` run says it as well.
 
 - **`decoder_no_ack` says who said it: `details.no_ack_source`.** `"station"` when the
   command station sent `61 13`; `"inferred"` when railctl decided it, because the station

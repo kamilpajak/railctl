@@ -25,7 +25,8 @@ import pytest
 from typer.testing import CliRunner
 
 from railctl.backup import read_backup
-from railctl.catalog import curated_cvs, load_catalog
+from railctl.backup.plan import plan_restore, reason_zimo_only_not_zimo
+from railctl.catalog import catalog_for, curated_cvs, load_catalog, zimo_specific_cvs
 from railctl.cli._meta import BACKUP_RETRY_PASSES_OPT, command_meta
 from railctl.cli.commands.backup import (
     HOLE_PASSES,
@@ -33,6 +34,8 @@ from railctl.cli.commands.backup import (
     HOLES_RETRIED_EVENT,
     LATE_ANSWER_EVENT,
     SINGLETON_READS,
+    SINGLETON_RETRIED_EVENT,
+    STOPPED_NOTHING_ANSWERED,
 )
 from railctl.cli.main import app
 from railctl.errors import (
@@ -40,6 +43,7 @@ from railctl.errors import (
     AbortedError,
     DecoderNoAckError,
     DecoderNotRespondingError,
+    LinkTimeout,
     ShortCircuitError,
     StationBusyError,
     UnsupportedCommandError,
@@ -113,7 +117,9 @@ class HoleStation(backup_tests.FakeBackupStation):
             raise pending.pop(0)
         return super().cv_read(cv, address=address, mode=mode, page=page)
 
-    def cv_read_many(self, specs, *, address=None, mode=ProgMode.SERVICE, on_progress=None):
+    def cv_read_many(self, specs, *, address=None, mode=ProgMode.AUTO, on_progress=None):
+        # AUTO by default, as on the real facade: a caller that forgets to
+        # name its mode must be seen to have forgotten.
         self.batch_calls.append({"specs": list(specs), "address": address, "mode": mode})
         outcomes = []
         for index, spec in enumerate(specs):
@@ -191,7 +197,13 @@ def test_a_cv_that_answers_on_the_first_extra_pass_is_filled_in(monkeypatch, tmp
         "unanswered": [],
     }
     assert f"CV{A}" in warning["message"]
-    assert _warnings(result, "backup.incomplete") == []
+    # The WHOLE list: an ordinary CV decided nothing, so no warning may claim
+    # that something was decided without it.
+    assert [w["name"] for w in _envelope(result)["warnings"]] == [HOLES_RETRIED_EVENT]
+    # Asked the way the collection asks: the programming track, no address.
+    (pass_call,) = fake.batch_calls[NORMAL_BATCHES:]
+    assert pass_call["mode"] is ProgMode.SERVICE
+    assert pass_call["address"] is None
 
 
 def test_the_default_number_of_passes_is_small_and_published():
@@ -200,6 +212,9 @@ def test_the_default_number_of_passes_is_small_and_published():
     assert 1 + HOLE_PASSES == SINGLETON_READS
     assert BACKUP_RETRY_PASSES_OPT.default == HOLE_PASSES
     assert BACKUP_RETRY_PASSES_OPT in command_meta("backup").options
+    # The values CHANGELOG and the help state, not only their relation.
+    assert (HOLE_PASSES, HOLE_PASSES_MAX) == (2, 5)
+    assert f"0 to {HOLE_PASSES_MAX};" in BACKUP_RETRY_PASSES_OPT.help
 
 
 def test_each_pass_asks_only_for_what_is_still_a_hole(monkeypatch, tmp_path):
@@ -387,7 +402,10 @@ def test_the_help_text_says_how_a_stream_row_is_superseded():
     assert "ndjson" in text
     assert "last cv line" in text
     assert HOLES_RETRIED_EVENT in text
+    assert LATE_ANSWER_EVENT in text
     assert "0 turns" in text
+    # The worst case, where the default-path user reads it.
+    assert "passes + 1 times as long" in text
 
 
 # -- the main track -------------------------------------------------------------
@@ -508,10 +526,13 @@ def test_a_pass_that_meets_another_failure_stops_and_keeps_the_row_as_it_was(mon
     assert warning["details"]["stopped"] == "short_circuit"
     assert warning["details"]["failed"] == [{"cv": A, "code": "short_circuit"}]
     assert warning["details"]["filled"] == []
-    assert warning["details"]["unanswered"] == [
-        {"cv": cv, "attempts": 1 if cv == A else 2} for cv in sorted([A, B])
-    ]
+    # A met a short, which is not a second silence: it is under `failed` only.
+    # B was read again and again not acknowledged.
+    assert warning["details"]["unanswered"] == [{"cv": B, "attempts": 2}]
+    assert "not_reread" not in warning["details"]
     assert "short_circuit" in warning["message"]
+    assert f"1 still did not (CV{B})" in warning["message"]
+    assert f"1 met a different failure when read again (CV{A})" in warning["message"]
 
 
 def test_a_cv_no_pass_reached_keeps_its_row(monkeypatch, tmp_path):
@@ -539,7 +560,11 @@ def test_a_cv_no_pass_reached_keeps_its_row(monkeypatch, tmp_path):
     assert "not attempted" not in row["detail"]
     (warning,) = _warnings(result, HOLES_RETRIED_EVENT)
     assert warning["details"]["stopped"] == "not_attempted"
-    assert warning["details"]["unanswered"] == [{"cv": A, "attempts": 1}]
+    # Nothing was sent for it, so it did not "still not answer".
+    assert warning["details"]["unanswered"] == []
+    assert warning["details"]["not_reread"] == [A]
+    assert "still did not" not in warning["message"]
+    assert f"1 was not read again (CV{A})" in warning["message"]
 
 
 def test_a_pass_that_raises_does_not_cost_the_file(monkeypatch, tmp_path):
@@ -563,7 +588,8 @@ def test_a_pass_that_raises_does_not_cost_the_file(monkeypatch, tmp_path):
     assert _envelope(result)["result"]["path"] == str(out)
     (warning,) = _warnings(result, HOLES_RETRIED_EVENT)
     assert warning["details"]["stopped"] == "station_busy"
-    assert warning["details"]["unanswered"] == [{"cv": A, "attempts": 1}]
+    assert warning["details"]["unanswered"] == []
+    assert warning["details"]["not_reread"] == [A]
     assert "failed" not in warning["details"]
 
 
@@ -597,8 +623,16 @@ def test_a_sweep_gets_the_passes_and_its_counter_does_not_run_past_the_total(mon
     assert result.exit_code == 0, result.stderr
     assert _pass_batches(fake) == [[A]]
     total = read_backup(out).summary["requested"]
-    (done,) = [line for line in result.stderr.splitlines() if " CVs read in " in line]
+    stderr = result.stderr.splitlines()
+    (done,) = [line for line in stderr if " CVs read in " in line]
     assert done.startswith(f"sweep: {total} of {total} CVs read in ")
+    # `--yes` skipped the question that mentions the passes, so the run says it.
+    (starting,) = [line for line in stderr if line.startswith("sweep: pass ")]
+    assert starting.startswith(
+        f"sweep: pass 1 of at most {HOLE_PASSES} over 1 unacknowledged CV, about "
+    )
+    assert starting.endswith(" more")
+    assert stderr.index(starting) < stderr.index(done)
 
 
 def test_the_sweep_question_says_the_passes_can_lengthen_it(monkeypatch, tmp_path):
@@ -642,6 +676,30 @@ def test_the_sweep_question_says_the_passes_can_lengthen_it(monkeypatch, tmp_pat
     assert "read again" not in off_envelope["message"]
 
 
+def test_a_main_track_sweep_is_not_told_about_passes_it_will_not_get(monkeypatch, tmp_path):
+    backup_tests._install(monkeypatch, HoleStation(capabilities=backup_tests.POM_YES_CAPS))
+    asked = runner.invoke(
+        app,
+        [
+            "backup",
+            "--address",
+            "3",
+            "--out",
+            str(tmp_path / "sweep.json"),
+            "--all",
+            "--mode",
+            "pom",
+            "--non-interactive",
+            "--format",
+            "json",
+        ],
+    )
+    envelope = backup_tests._stderr_envelope(asked)
+    assert envelope["code"] == "confirmation_required"
+    assert "--retry-passes" not in envelope["message"]
+    assert "read again" not in envelope["message"]
+
+
 # -- a leading CV that answers late -------------------------------------------------
 
 
@@ -677,6 +735,10 @@ def test_cv8_answering_on_a_pass_is_recorded_and_the_names_are_not_redone(monkey
     assert "later pass" in withheld["message"]
     (retried,) = _warnings(result, HOLES_RETRIED_EVENT)
     assert retried["details"]["filled"] == [{"cv": 8, "pass": 1, "attempts": SINGLETON_READS + 1}]
+    # Past tense: this sentence is published although the row was filled later.
+    (singleton,) = _warnings(result, SINGLETON_RETRIED_EVENT)
+    assert singleton["message"].endswith("was recorded as no_response")
+    assert "is recorded" not in singleton["message"]
 
 
 def test_cv8_still_silent_after_the_passes_reads_as_it_did_before(monkeypatch, tmp_path):
@@ -721,3 +783,313 @@ def test_a_sweeps_late_cv29_decided_nothing_and_gets_no_such_warning(monkeypatch
     result, _ = _run_json(tmp_path, "--all", "--yes")
     assert _rows(result)[29]["status"] == "ok"
     assert _warnings(result, LATE_ANSWER_EVENT) == []
+
+
+# -- review: wiring -------------------------------------------------------------------
+
+
+def test_ndjson_honours_zero_passes(monkeypatch, tmp_path):
+    fake = backup_tests._install(monkeypatch, HoleStation(batch_script={A: _misses(A, 1)}))
+    result, _ = _run_ndjson(tmp_path, "--retry-passes", "0")
+    assert result.exit_code == DOMAIN_FAILURE_EXIT_CODE
+    assert _pass_batches(fake) == []
+    lines = backup_tests._ndjson_lines(result.stdout)
+    assert not [line for line in lines if line["type"] == "cv" and "pass" in line]
+    assert not [line for line in lines if line.get("name") == HOLES_RETRIED_EVENT]
+    assert lines[-1]["no_response"] == 1
+    assert lines[-1]["complete"] is False
+
+
+def test_ndjson_refuses_a_number_of_passes_outside_the_bound(monkeypatch, tmp_path):
+    backup_tests._boom_open(monkeypatch)
+    result, out = _run_ndjson(tmp_path, f"--retry-passes={HOLE_PASSES_MAX + 1}")
+    assert result.exit_code == USAGE_EXIT_CODE
+    assert result.stdout == ""
+    envelope = backup_tests._stderr_envelope(result)
+    assert envelope["details"]["reason"] == "retry_passes_out_of_range"
+    assert envelope["details"]["maximum"] == HOLE_PASSES_MAX
+    assert not out.exists()
+
+
+def test_the_stdout_stream_refusal_keeps_a_typed_number_of_passes(monkeypatch):
+    backup_tests._boom_open(monkeypatch)
+    result = runner.invoke(
+        app,
+        ["backup", "--address", "3", "--out", "-", "--format", "ndjson", "--retry-passes", "1"],
+    )
+    assert result.exit_code == USAGE_EXIT_CODE
+    keep_stream, keep_stdout = backup_tests._stderr_envelope(result)["suggestions"]
+    for suggestion in (keep_stream, keep_stdout):
+        assert suggestion[suggestion.index("--retry-passes") + 1] == "1"
+
+
+def test_a_pass_takes_outcomes_that_were_only_returned(monkeypatch, tmp_path):
+    """A facade that reports nothing through `on_progress` and hands back the
+    finished list: the pass must read its answers off that list."""
+
+    class ReturnsOnly(HoleStation):
+        def cv_read_many(self, specs, *, address=None, mode=ProgMode.SERVICE, on_progress=None):
+            if len(self.batch_calls) >= NORMAL_BATCHES:
+                on_progress = None
+            return super().cv_read_many(specs, address=address, mode=mode, on_progress=on_progress)
+
+    backup_tests._install(
+        monkeypatch, ReturnsOnly(batch_script={A: _misses(A, 1), B: _misses(B, 2)})
+    )
+    result, out = _run_json(tmp_path)
+    assert result.exit_code == 0, result.stderr
+    assert read_backup(out).summary["complete"] is True
+    (warning,) = _warnings(result, HOLES_RETRIED_EVENT)
+    assert warning["details"]["filled"] == [
+        {"cv": cv, "pass": 2 if cv == B else 1, "attempts": 3 if cv == B else 2}
+        for cv in sorted([A, B])
+    ]
+
+
+# -- review: what a leading CV may be asked again for ------------------------------------
+
+
+@pytest.mark.parametrize(
+    "error", [DecoderNotRespondingError("nothing"), UnsupportedCommandError("61 82")]
+)
+def test_cv8_failing_for_anything_but_a_missing_acknowledgement_is_not_asked_again(
+    monkeypatch, tmp_path, error
+):
+    """CV8 is read softly, so ANY failure of it is a row. Only one kind of row
+    is a candidate for the passes, and that holds for a leading CV too."""
+    fake = backup_tests._install(monkeypatch, HoleStation(read_errors={8: error}))
+    result, _ = _run_json(tmp_path)
+    assert result.exit_code == DOMAIN_FAILURE_EXIT_CODE
+    assert _rows(result)[8]["status"] != "ok"
+    assert _pass_batches(fake) == []
+    assert _warnings(result, HOLES_RETRIED_EVENT) == []
+
+
+# -- review: no pass on top of a bench fault -----------------------------------------------
+
+
+class EndsABatch(HoleStation):
+    """Ends the main batch the way the station layer does: the CV that met the
+    fault carries it (or nobody does, for a session that would not close) and
+    every CV after it comes back not attempted."""
+
+    def __init__(self, *, at: int, fault: Exception | None, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.at = at
+        self.fault = fault
+
+    def cv_read_many(self, specs, *, address=None, mode=ProgMode.SERVICE, on_progress=None):
+        if len(self.batch_calls) != NORMAL_BATCHES - 1:
+            return super().cv_read_many(specs, address=address, mode=mode, on_progress=on_progress)
+        self.batch_calls.append({"specs": list(specs), "address": address, "mode": mode})
+        outcomes = []
+        ended = False
+        for index, spec in enumerate(specs):
+            if spec.cv == self.at:
+                ended = True
+                error = self.fault
+                result = None
+            elif ended:
+                error = result = None
+            else:
+                pending = self.batch_script.get(spec.cv)
+                error = pending.pop(0) if pending else None
+                result = None if error is not None else self._result(spec.cv, mode)
+            outcome = CvReadOutcome(spec=spec, result=result, error=error)
+            on_progress((index, len(specs), outcome))
+            outcomes.append(outcome)
+        return outcomes
+
+
+#: The last CV of the main batch: a fault there leaves no not-attempted tail.
+LAST = max(cv for cv in CURATED if cv <= 255 and cv not in LEADING and cv not in IDENTITY)
+
+
+@pytest.mark.parametrize(
+    ("at", "fault", "stopped"),
+    [
+        (C, ShortCircuitError("short"), "short_circuit"),
+        (C, StationBusyError("busy"), "station_busy"),
+        # Nothing behind it to come back unsent: the error alone must be enough.
+        (LAST, ShortCircuitError("short"), "short_circuit"),
+        (LAST, LinkTimeout("dead"), LinkTimeout.code),
+        # A session that would not close: no CV carries an error at all.
+        (C, None, "not_attempted"),
+    ],
+)
+def test_no_pass_is_made_after_a_collection_that_ended_on_a_bench_fault(
+    monkeypatch, tmp_path, at, fault, stopped
+):
+    """`cv_read_many` stops opening sessions after these, because a fresh one
+    only buries the fault. An extra pass IS a fresh session."""
+    assert A < C < LAST
+    fake = backup_tests._install(
+        monkeypatch, EndsABatch(at=at, fault=fault, batch_script={A: _misses(A, 1)})
+    )
+    result, out = _run_json(tmp_path)
+    assert result.exit_code == DOMAIN_FAILURE_EXIT_CODE, result.stderr
+    assert _pass_batches(fake) == []
+    assert _rows(result)[A]["status"] == "no_response"
+    assert read_backup(out).summary["complete"] is False
+    (warning,) = _warnings(result, HOLES_RETRIED_EVENT)
+    assert warning["details"] == {
+        "passes": 0,
+        "max_passes": HOLE_PASSES,
+        "retried": [],
+        "filled": [],
+        "unanswered": [],
+        "not_reread": [A],
+        "stopped": stopped,
+    }
+    assert "none was read again" in warning["message"]
+    assert stopped in warning["message"]
+
+
+def test_no_pass_is_made_after_cv8_itself_met_a_bench_fault(monkeypatch, tmp_path):
+    """CV8 is the one leading read whose short circuit is a row and not an abort."""
+    fake = backup_tests._install(
+        monkeypatch,
+        HoleStation(read_errors={8: ShortCircuitError("short")}, batch_script={A: _misses(A, 1)}),
+    )
+    result, _ = _run_json(tmp_path)
+    assert _pass_batches(fake) == []
+    (warning,) = _warnings(result, HOLES_RETRIED_EVENT)
+    assert warning["details"]["stopped"] == "short_circuit"
+    assert warning["details"]["not_reread"] == [A]
+
+
+def test_an_ordinary_error_row_does_not_cancel_the_passes(monkeypatch, tmp_path):
+    """A refusal of one CV does not end a batch in the station layer, and it
+    does not end the passes for the others here."""
+    fake = backup_tests._install(
+        monkeypatch,
+        HoleStation(
+            read_errors={B: UnsupportedCommandError("61 82")}, batch_script={A: _misses(A, 1)}
+        ),
+    )
+    result, _ = _run_json(tmp_path)
+    assert _pass_batches(fake) == [[A]]
+    assert _rows(result)[A]["status"] == "ok"
+
+
+# -- review: a run in which nothing answered -------------------------------------------------
+
+
+def test_no_pass_is_made_when_not_one_cv_answered(monkeypatch, tmp_path):
+    """An empty programming track looks like this, and a decoder that
+    acknowledges half its reads never does. Re-reading the whole set twice
+    more would triple the run to learn nothing."""
+    everything = {cv: _no_ack(cv) for cv in {*CATALOG, *LEADING, *IDENTITY}}
+    fake = backup_tests._install(monkeypatch, HoleStation(read_errors=everything))
+    result, _ = _run_json(tmp_path)
+    assert result.exit_code == DOMAIN_FAILURE_EXIT_CODE, result.stderr
+    assert _pass_batches(fake) == []
+    rows = _rows(result)
+    assert not [cv for cv, row in rows.items() if row["status"] == "ok"]
+    holes = sorted(
+        cv for cv, row in rows.items() if row["status"] == "no_response" and cv not in (31, 32)
+    )
+    assert len(holes) > 10
+    (warning,) = _warnings(result, HOLES_RETRIED_EVENT)
+    assert warning["details"] == {
+        "passes": 0,
+        "max_passes": HOLE_PASSES,
+        "retried": [],
+        "filled": [],
+        "unanswered": [],
+        "not_reread": holes,
+        "stopped": STOPPED_NOTHING_ANSWERED,
+    }
+    assert "not one CV of this run answered" in warning["message"]
+    assert "unknown, not absent" in warning["message"]
+
+
+def test_one_answer_is_enough_for_the_passes_to_run(monkeypatch, tmp_path):
+    """The cut-off is "nothing at all", not "most": every batch CV is a hole
+    and the leading reads answered."""
+    batch = [cv for cv in CURATED if cv not in LEADING and cv not in backup_tests.OVER_BOUND]
+    fake = backup_tests._install(
+        monkeypatch, HoleStation(batch_script={cv: _misses(cv, 1) for cv in batch})
+    )
+    result, out = _run_json(tmp_path)
+    assert result.exit_code == 0, result.stderr
+    assert _pass_batches(fake) == [sorted(batch)]
+    assert read_backup(out).summary["complete"] is True
+
+
+# -- review: what restore does with a late CV8 ------------------------------------------------
+
+
+def test_a_file_with_a_late_zimo_cv8_is_restorable_and_its_sweep_label_holds_nothing_back(
+    monkeypatch, tmp_path
+):
+    """The decision, pinned: the decoder block follows the rows, so restore's
+    identity gate has what it needs - and restore then goes by the decoder's
+    live CV8 and the CV number, never by a row's `source`. The rows this run
+    recorded unnamed are planned for writing WITHOUT --include-sweep, and the
+    warnings say exactly that instead of promising the opposite."""
+    backup_tests._install(
+        monkeypatch, HoleStation(singleton_script={8: _misses(8, SINGLETON_READS)})
+    )
+    result, out = _run_json(tmp_path)
+    assert result.exit_code == 0, result.stderr
+    document = read_backup(out)
+    # Everything restore's gate compares is in the block.
+    assert document.decoder["manufacturer_id"] == backup_tests.ZIMO
+    assert {"decoder_type", "serial_bytes"} <= set(document.decoder)
+    assert document.catalog["family"] == "unknown"
+    unnamed = {
+        record.cv
+        for record in document.cvs
+        if record.cv in zimo_specific_cvs(CATALOG) and record.source == "sweep"
+    }
+    assert unnamed
+    plan = plan_restore(
+        document.cvs,
+        {},
+        catalog_for(CATALOG, backup_tests.ZIMO),
+        backup_tests.SERVICE_CAPS,
+        with_address=False,
+        merge_cv29=False,
+        include_sweep=False,
+    )
+    written = {row.num for row in plan if row.action == "write"}
+    assert written & unnamed
+    (withheld,) = _warnings(result, "backup.vendor_catalog_withheld")
+    assert "does not hold them back" in withheld["message"]
+    assert "without --include-sweep" in withheld["message"]
+    (late,) = _warnings(result, LATE_ANSWER_EVENT)
+    assert "restore accepts this file" in late["message"]
+    assert "live CV8" in late["message"]
+
+
+def test_a_file_with_a_late_cv8_of_another_make_has_its_zimo_rows_skipped_by_restore(
+    monkeypatch, tmp_path
+):
+    """The decoder this change was made for. CV8 = 162 arrives late, the ZIMO
+    CVs were read unnamed, and restore - gated on that CV8 - leaves them alone."""
+    other = 162
+    backup_tests._install(
+        monkeypatch,
+        HoleStation(read_values={8: other}, singleton_script={8: _misses(8, SINGLETON_READS)}),
+    )
+    result, out = _run_json(tmp_path)
+    assert result.exit_code == 0, result.stderr
+    document = read_backup(out)
+    assert document.decoder["manufacturer_id"] == other
+    assert "decoder_type" not in document.decoder
+    assert "serial_bytes" not in document.decoder
+    zimo_only = zimo_specific_cvs(CATALOG)
+    assert [record for record in document.cvs if record.cv in zimo_only]
+    plan = plan_restore(
+        document.cvs,
+        {},
+        catalog_for(CATALOG, other),
+        backup_tests.SERVICE_CAPS,
+        with_address=False,
+        merge_cv29=False,
+        include_sweep=False,
+        zimo_only=zimo_only,
+        zimo_only_reason=reason_zimo_only_not_zimo(other),
+    )
+    assert not [row.num for row in plan if row.num in zimo_only and row.action == "write"]
