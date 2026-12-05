@@ -41,6 +41,7 @@ from railctl.errors import (
     DecoderNoAckError,
     DecoderNotRespondingError,
     ShortCircuitError,
+    StationBusyError,
     UnsupportedCommandError,
     exit_code_for,
 )
@@ -539,6 +540,31 @@ def test_a_cv_no_pass_reached_keeps_its_row(monkeypatch, tmp_path):
     (warning,) = _warnings(result, HOLES_RETRIED_EVENT)
     assert warning["details"]["stopped"] == "not_attempted"
     assert warning["details"]["unanswered"] == [{"cv": A, "attempts": 1}]
+
+
+def test_a_pass_that_raises_does_not_cost_the_file(monkeypatch, tmp_path):
+    """The collection is done by then. A busy station on an EXTRA read ends the
+    passes; it must not turn a delivered backup into an error with no file."""
+
+    class RaisesOnAPass(HoleStation):
+        def cv_read_many(self, specs, *, address=None, mode=ProgMode.SERVICE, on_progress=None):
+            if len(self.batch_calls) >= NORMAL_BATCHES:
+                self.batch_calls.append({"specs": list(specs), "address": address, "mode": mode})
+                raise StationBusyError("busy")
+            return super().cv_read_many(specs, address=address, mode=mode, on_progress=on_progress)
+
+    fake = backup_tests._install(monkeypatch, RaisesOnAPass(batch_script={A: _misses(A, 1)}))
+    result, out = _run_json(tmp_path)
+    assert result.exit_code == DOMAIN_FAILURE_EXIT_CODE, result.stderr
+    assert _pass_batches(fake) == [[A]]
+    document = read_backup(out)
+    assert document.interrupted is False
+    assert document.summary["no_response"] == 1
+    assert _envelope(result)["result"]["path"] == str(out)
+    (warning,) = _warnings(result, HOLES_RETRIED_EVENT)
+    assert warning["details"]["stopped"] == "station_busy"
+    assert warning["details"]["unanswered"] == [{"cv": A, "attempts": 1}]
+    assert "failed" not in warning["details"]
 
 
 def test_an_interrupt_during_a_pass_still_leaves_the_partial_file(monkeypatch, tmp_path):
