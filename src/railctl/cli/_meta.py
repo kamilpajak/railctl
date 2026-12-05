@@ -1467,21 +1467,22 @@ _ERROR_DETAIL_FIELDS: Final[dict[str, tuple[dict[str, object], ...]]] = {
                 {
                     "value": "pre_read",
                     "summary": (
-                        "Reading the pair as found, before anything was written. Exit 7, "
-                        "retryable true, like the row."
+                        "Reading the pair as found, before anything was written. "
+                        f"Exit {RETRYABLE_EXIT_CODE}, retryable true, like the row."
                     ),
                 },
                 {
                     "value": "select",
                     "summary": (
                         "Selecting the requested page. The indexed CV was not written. "
-                        "Exit 7, retryable true, like the row."
+                        f"Exit {RETRYABLE_EXIT_CODE}, retryable true, like the row."
                     ),
                 },
                 {
                     "value": errors.PAGE_PHASE_RESTORE,
                     "summary": (
-                        "Putting the pair found back. THIS INSTANCE IS EXIT 9, RETRYABLE "
+                        "Putting the pair found back. THIS INSTANCE IS EXIT "
+                        f"{DOMAIN_FAILURE_EXIT_CODE}, RETRYABLE "
                         "FALSE, unlike the row: the index page was not put back, and a "
                         "rerun would take the page the failed run left selected for the "
                         "one the decoder started on. Read CV31/CV32 first."
@@ -1642,7 +1643,8 @@ _COMMAND_EXIT_MEANINGS: Final[dict[str, dict[int, str]]] = {
             "failures every CV command inherits - decoder_not_responding, short_circuit and "
             "the rest - which stop a stage part-way rather than refusing it; a "
             "decoder_no_ack is among them only when it happened while CV31/CV32 were being "
-            "put back (details.page_phase restore), and exits 7 otherwise. Ctrl-C is exit 130, and nothing is rolled back"
+            f"put back (details.page_phase restore), and exits {RETRYABLE_EXIT_CODE} otherwise. "
+            "Ctrl-C is exit 130, and nothing is rolled back"
         ),
     },
     # 0 is the row this command exists to state out loud. Every other command's

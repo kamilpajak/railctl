@@ -716,7 +716,12 @@ def exit_code_for(exc: BaseException) -> int:
     for klass in type(exc).__mro__:
         code = EXIT_CODES.get(klass)  # type: ignore[arg-type]
         if code is not None:
-            if code == RETRYABLE_EXIT_CODE and _retry_would_mislead(exc):
-                return DOMAIN_FAILURE_EXIT_CODE
+            # Read off the MAP, not off this module's imported constants. The
+            # exit-code canary (`tests/conftest.py`) shifts the map and the
+            # `exit_codes` module after this module bound its own copies, so a
+            # comparison against the bound name is false under the canary and
+            # the veto silently never fires - which is how CI caught it.
+            if code == EXIT_CODES[LinkTimeout] and _retry_would_mislead(exc):
+                return EXIT_CODES[RailctlError]
             return code
     return UNMAPPED_EXIT_CODE
