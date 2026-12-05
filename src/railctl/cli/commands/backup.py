@@ -307,21 +307,33 @@ DEFAULT_PAGE: Final[CvPage] = (0, 0)
 #: the catalog does not name.
 NEUTRAL_PAGES: Final[frozenset[CvPage]] = frozenset({(0, 0), (0, 1)})
 
-#: How many times one of the four leading reads (CV31, CV32, CV29, CV8) is
-#: asked before a missing acknowledgement is taken for the answer. Each ask is
-#: its own service session, and the programmer waits out the measured gap
-#: between two sessions by itself, so a repeat here IS the wait - nothing in
-#: this file sleeps. Three, because the decoder this was written for
-#: acknowledges about half its reads (three misses in a row: roughly one run
-#: in eight), and because four silent CVs at this bound still finish in about
-#: a minute rather than hanging a backup on a decoder that will never answer.
+#: How many times a leading read is asked before a missing acknowledgement is
+#: taken for the answer: the two index selectors at this bound, CV29 and CV8
+#: at `PLAN_SINGLETON_READS`. Each ask is its own service session, and the
+#: programmer waits out the measured gap between two sessions by itself, so a
+#: repeat here IS the wait - nothing in this file sleeps.
+#:
+#: Three is a bound, not a rate. What was measured, on the one decoder this
+#: exists for (PIKO 52388; docs/probe-results.md, "A backup with extra passes
+#: read all 80"): CV32 answered
+#: on its third session in one backup and CV29 on its third in another, and
+#: CV8 was not acknowledged in three sessions in any of three backups - which
+#: is why CV8 no longer stops here. Three unanswered sessions of one CV took
+#: 18.2 s in the 2026-12-05 run, so two selectors that stay silent cost about
+#: 36 s rather than hanging the backup.
+#:
+#: This comment used to derive the number from "acknowledges about half its
+#: reads, so three misses in a row are roughly one run in eight". Neither
+#: figure was measured for a read inside a backup: there, about one first
+#: read in six went unacknowledged, and the misses did not fall evenly - the
+#: same five CVs were holes in both backups taken without passes.
 SINGLETON_READS: Final[int] = 3
 
 #: The same bound for the two leading reads the PLAN hangs on: CV29 (which
 #: curated set) and CV8 (which catalog, which names). Larger than
 #: `SINGLETON_READS` because a late answer to either cannot be applied - the
 #: set is planned and the rows are named by then, and a value that arrives on
-#: an extra pass ends the run incomplete (`_planning_caveats`) - and because
+#: an extra pass ends the run incomplete (`planning_caveats`) - and because
 #: each is one CV, so the bound costs one more session per silent ask and
 #: nothing when the read answers.
 #:
@@ -341,40 +353,54 @@ PLAN_SINGLETON_READS: Final[int] = 6
 #: How many extra passes a backup makes over the CVs that ended `no_response`
 #: for want of an acknowledgement, re-reading only those (`--retry-passes`).
 #:
-#: Two, from the one rate that was measured: the decoder this exists for
-#: acknowledges about half its service-mode reads, at random - two backups a
-#: day apart had 13 and 14 holes out of 80, a different set each time, and the
-#: 58 CVs read in both agreed (docs/probe-results.md, "A second decoder reads
-#: half the time, in the vendor's own tool too"). At one in two, 14 holes are
-#: about 7 after one pass and 3 or 4 after two, and two passes make an ordinary
-#: CV asked exactly as often as a leading one (`SINGLETON_READS`). A third
-#: would fill one or two more; that is what the option is for.
+#: Two, for the curated set and for `--all` alike. What stands behind the
+#: number is one decoder on one bench (PIKO 52388; docs/probe-results.md,
+#: "A backup with extra passes read all 80"), and nothing here predicts what a
+#: pass will fill:
+#:
+#: - Without passes, two backups of the 80 curated CVs left 13 and 14
+#:   unacknowledged: a first read went unanswered about one time in six.
+#:   ("About half" is the vendor tool's figure for eight single reads of CV7
+#:   and CV8, not a rate for a backup.) CV3, CV5, CV7, CV8 and CV57 were holes
+#:   in both, so the holes were not a fresh draw each time.
+#: - The one run WITH passes (2026-12-05, `--retry-passes 5`) started from 12
+#:   holes. Pass 1 asked 12 and filled 9; pass 2 asked 3 and filled 1; pass 3
+#:   asked 2 and filled none; pass 4 asked 2 and filled both. 80 of 80, and
+#:   pass 5 did not run.
+#:
+#: So in the only run there is, this default would have left 2 holes, and it
+#: took 4 passes to fill everything. Two is kept all the same, and not because
+#: any arithmetic says it is enough: one run does not say how many passes the
+#: next one needs (its third pass filled nothing and its fourth filled two),
+#: the first two passes filled 10 of the 12, and a run that ends with holes
+#: says so and names the option. No sweep of that decoder exists; the only
+#: measured `--all` sweep, of the reference ZIMO, had 1 unacknowledged CV in
+#: 1024, so for a sweep the number is the curated one, not a measured one.
 #:
 #: What it costs follows the holes. A pass reads each remaining hole once,
-#: `SERVICE_BATCH_SIZE` to a session, so it is one read per hole plus one
-#: session gap per group: at the rates measured on this bench (1.86 s per CV
-#: inside a group, a 3.0 s gap) the 14 + 7 re-reads above are about 50 s on
-#: top of a backup measured at about three. The bound is therefore the set
-#: itself: a run in which most CVs are not acknowledged re-reads most of them
-#: on every pass and takes up to `passes + 1` times as long - which the
-#: option's help and the sweep's question both say. Two cases that would hit
-#: that bound for nothing are cut off before the first pass: a run in which
-#: not one CV answered (no decoder that acknowledges half its reads looks
-#: like that; an empty or unseated programming track does), and a collection
-#: that itself ended on a bench fault (see `_Collection._retry_holes`).
-#: A CV that never
-#: acknowledges (CV100 on the reference ZIMO, "CV100 does not acknowledge,
-#: reproducibly") costs one read and one gap per pass - about 10 s for the two
-#: - and is a hole afterwards exactly as before: the passes cannot tell it
-#: from a flaky read, so they stop at the bound instead of pretending to.
-#: Those rates were measured on reads that answered; how long an unanswered
-#: one takes inside a group was not timed separately.
+#: `SERVICE_BATCH_SIZE` to a session. In that run the four passes - 19
+#: re-reads in five sessions - took about 48 s of 280 s; a re-read inside a
+#: session cost about 1.7 s whether it was acknowledged or not, and the first
+#: row of each session arrived about 6 s after the row before it. The bound is
+#: therefore the set itself: a run in which most CVs are not acknowledged
+#: re-reads most of them on every pass and takes up to `passes + 1` times as
+#: long - which the option's help and the sweep's question both say. Two cases
+#: that would hit that bound for nothing are cut off before the first pass: a
+#: run in which not one CV answered (an empty or unseated programming track
+#: looks like that), and a collection that itself ended on a bench fault (see
+#: `_Collection._retry_holes`).
+#: A CV that never acknowledges (CV100 on the reference ZIMO, "CV100 does not
+#: acknowledge, reproducibly") is read once more per pass and is a hole
+#: afterwards exactly as before: the passes cannot tell it from a read that
+#: would have answered next time, so they stop at the bound instead of
+#: pretending to.
 HOLE_PASSES: Final[int] = BACKUP_RETRY_PASSES_DEFAULT
 
-#: The most `--retry-passes` accepts. Five passes are six asks, and a CV that
-#: answers half the time misses six in a row once in 64: past that a silent CV
-#: is far more likely one that never acknowledges than one still owed a
-#: chance, and every further pass only buys the same answer for more time.
+#: The most `--retry-passes` accepts. A bound, not a rate: the one run with
+#: passes needed four of them, so the ceiling sits one above the most that has
+#: been seen to help. Every pass re-reads everything still silent, and a CV
+#: that never acknowledges looks the same on its sixth read as on its first -
+#: past this the answer is a second backup, not a longer one.
 HOLE_PASSES_MAX: Final[int] = BACKUP_RETRY_PASSES_MAX
 
 #: The ndjson line type of one re-read made by an extra pass. Additive: `cv`
@@ -403,8 +429,9 @@ LATE_ANSWER_EVENT: Final[str] = BACKUP_LATE_ANSWER_EVENT
 _STOPPED_NOT_ATTEMPTED: Final[str] = "not_attempted"
 
 #: `details.stopped` when no pass was made because not one CV of the run had
-#: answered. Zero answers is not the half-the-time decoder the passes exist
-#: for, and re-reading everything would only multiply the run's length.
+#: answered. Zero answers is not the decoder the passes exist for - that one
+#: answered five first reads in six - and re-reading everything would only
+#: multiply the run's length.
 STOPPED_NOTHING_ANSWERED: Final[str] = "nothing_answered"
 
 #: The two leading CVs an extra pass may fill, and the name of the decision
@@ -1113,8 +1140,8 @@ class _Collection:
 
         Programming track only. POM makes its own attempts inside every read
         (`Timing.pom_read_attempts`), each silent one costing seconds, and the
-        failure this answers - an acknowledgement that comes about half the
-        time - was measured in service mode; stacking passes on POM would
+        failure this answers - a read that is not acknowledged and then is,
+        when asked again - was measured in service mode; stacking passes on POM would
         multiply a timeout nobody measured a remedy for. The same rule the
         leading reads follow.
 
@@ -1134,8 +1161,10 @@ class _Collection:
         file "complete" with those CVs still unread. They keep their own
         `SINGLETON_READS` and stay holes, so the run stays incomplete.
 
-        CV29 and CV8 do get their chance, and when one answers late the value
-        is RECORDED and nothing is re-planned - see `_note_late_answers`.
+        CV29 and CV8 do get their chance, after the larger bound of leading
+        reads they already had (`PLAN_SINGLETON_READS`). When one answers
+        late the value is RECORDED, nothing is re-planned, and the file is
+        marked incomplete for it - see `_note_late_answers`.
 
         Two runs get no pass at all, and the summary says which
         (`passes: 0`, `details.stopped`, the holes under `not_reread`):
@@ -1150,8 +1179,9 @@ class _Collection:
           station event and marks no CV. A pass then opens one session, meets
           the busy station, and ends as `stopped`.
         - A run in which not one CV answered. That is not a decoder that
-          acknowledges half its reads; it is an empty track or an unseated
-          decoder, and the passes would multiply the whole run for nothing.
+          acknowledges most of its reads and misses some; it is an empty
+          track or an unseated decoder, and the passes would multiply the
+          whole run for nothing.
         """
         if self.mode is not ProgMode.SERVICE or self._hole_passes <= 0:
             return
@@ -2017,8 +2047,10 @@ class _BackupRun:
         confirm(
             f"sweep {bound} CVs (CV1..CV{bound}) off the decoder - about "
             f"{format_duration(seconds)} at the measured {SWEEP_SECONDS_PER_CV} s per CV "
-            f"(docs/probe-results.md, 2026-08-19). Nothing is written to the decoder, and "
-            f"the run normally ends incomplete because most CV numbers answer nothing. "
+            f"(docs/probe-results.md, 2026-08-19). Nothing is written to the decoder. A CV "
+            f"that does not answer is recorded as no_response and leaves the file "
+            f"incomplete; the one sweep measured on this bench got an answer from 1023 of "
+            f"1024 CVs and ended incomplete on the one. "
             f"{self._passes_note(mode)}Proceed",
             settings=self._settings,
             stdin=sys.stdin,

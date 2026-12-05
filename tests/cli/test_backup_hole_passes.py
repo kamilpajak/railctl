@@ -1,20 +1,23 @@
 """`backup` reads its unacknowledged CVs again before it calls them holes.
 
-Measured on a PIKO decoder on this station (docs/probe-results.md, "A second
-decoder reads half the time, in the vendor's own tool too"): about half of its
-service-mode reads are not acknowledged, at random - two backups a day apart
-had 13 and 14 holes out of 80, a different set each time. After the normal
-collection the command therefore makes a bounded number of extra passes over
-the CVs that ended `no_response` for want of an acknowledgement, and only
-those. What is pinned here:
+Measured on one PIKO decoder on this station (docs/probe-results.md,
+"A backup with extra passes read all 80"): two backups of its 80 curated CVs
+left 13 and 14 unacknowledged,
+about one first read in six, and five CVs were holes in both. The one run made
+with extra passes filled its 12 holes in four passes; two passes would have
+left two. After the normal collection the command therefore makes a bounded
+number of extra passes over the CVs that ended `no_response` for want of an
+acknowledgement, and only those. What is pinned here:
 
 - the passes are bounded, stop when no hole is left, and can be turned off;
 - nothing but a missing acknowledgement is asked again;
 - a CV that never acknowledges (CV100 on the reference ZIMO) stays a hole and
   the run stays incomplete;
-- every re-read is visible: on the row, in the stream, and in one warning;
-- a leading CV that answers late is recorded, and what was decided without it
-  is not quietly decided again.
+- every re-read is visible: on the row, in the file, in the stream (as a line
+  type of its own) and in one warning;
+- CV29 and CV8 get more leading reads than the selectors, and when one still
+  answers only on a pass it is recorded, what was decided without it is not
+  quietly decided again, and the file is not complete.
 """
 
 from __future__ import annotations
@@ -413,6 +416,7 @@ def test_the_help_text_says_how_the_stream_reports_a_re_read():
     assert "last line of a CV" in text
     assert HOLES_RETRIED_EVENT in text
     assert LATE_ANSWER_EVENT in text
+    assert "leaves the file incomplete" in text
     assert "0 turns" in text
     # The worst case, where the default-path user reads it.
     assert "passes + 1 times as long" in text
@@ -743,6 +747,9 @@ def test_the_sweep_question_says_the_passes_can_lengthen_it(monkeypatch, tmp_pat
     asked_envelope = backup_tests._stderr_envelope(asked)
     assert asked_envelope["code"] == "confirmation_required"
     assert "--retry-passes" in asked_envelope["message"]
+    # What the one measured sweep did, and no claim about what "most" CVs do.
+    assert "1023 of 1024" in asked_envelope["message"]
+    assert "most CV numbers" not in asked_envelope["message"]
     off = runner.invoke(
         app,
         [
@@ -1251,8 +1258,8 @@ def test_an_ordinary_error_row_does_not_cancel_the_passes(monkeypatch, tmp_path)
 
 
 def test_no_pass_is_made_when_not_one_cv_answered(monkeypatch, tmp_path):
-    """An empty programming track looks like this, and a decoder that
-    acknowledges half its reads never does. Re-reading the whole set twice
+    """An empty programming track looks like this; the decoder the passes
+    exist for answered most of its first reads. Re-reading the whole set twice
     more would triple the run to learn nothing."""
     everything = {cv: _no_ack(cv) for cv in {*CATALOG, *LEADING, *IDENTITY}}
     fake = backup_tests._install(monkeypatch, HoleStation(read_errors=everything))
