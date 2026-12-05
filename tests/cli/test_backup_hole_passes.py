@@ -909,7 +909,11 @@ def test_cv8_answering_on_a_pass_is_recorded_and_the_names_are_not_redone(monkey
             }
         ]
     }
-    assert "back the decoder up again" in late["message"]
+    # The remedy is offered, not promised: on the bench CV8 missed its
+    # leading reads in three backups of three.
+    assert "back the decoder up again" not in late["message"]
+    assert "A second backup" in late["message"]
+    assert "may end the same way" in late["message"]
     (withheld,) = _warnings(result, "backup.vendor_catalog_withheld")
     assert withheld["details"]["manufacturer_id"] is None
     assert withheld["details"]["late_manufacturer_id"] == backup_tests.ZIMO
@@ -951,6 +955,7 @@ def test_a_late_cv8_does_not_let_the_file_pass_as_a_complete_backup(monkeypatch,
     assert caveat["code"] == CAVEAT_PLANNED_WITHOUT_MANUFACTURER
     assert "CV8" in caveat["message"]
     assert "extra pass" in caveat["message"]
+    assert "may end the same way" in caveat["message"]
     document = read_backup(out)
     assert _caveat_codes(document) == [CAVEAT_PLANNED_WITHOUT_MANUFACTURER]
     assert document.incomplete_reasons == (CAVEAT_PLANNED_WITHOUT_MANUFACTURER,)

@@ -428,6 +428,16 @@ HOLE_PASSES_MAX: Final[int] = BACKUP_RETRY_PASSES_MAX
 #: passes existed. Named in `_meta` because the option's help documents it.
 REREAD_LINE: Final[str] = BACKUP_REREAD_LINE
 
+#: What a late CV29 or CV8 is told about the remedy, in the warning and in the
+#: file's caveat. It used to be "back the decoder up again for a file planned
+#: with the value", which is a prediction: on the one decoder this exists for,
+#: CV8 was not acknowledged in its leading reads in any of three backups, and
+#: the larger bound has not been run on the bench.
+_SECOND_BACKUP_NOTE: Final[str] = (
+    "A second backup plans with the value only if it answers in that run's leading reads, "
+    "which nothing measured promises: that run may end the same way"
+)
+
 #: The warnings (and ndjson `event` names) a softened leading read produces.
 #: Stable: a caller routes on these.
 SINGLETON_RETRIED_EVENT: Final[str] = "backup.singleton_retried"
@@ -1402,7 +1412,7 @@ class _Collection:
                     f'sweep), catalog.family is "unknown", and the decoder block carries '
                     f"the late value. Every row may be ok and this is still not the file a "
                     f"backup planned with CV{cv} would have written, so it is not "
-                    f"complete; back the decoder up again"
+                    f"complete. {_SECOND_BACKUP_NOTE}"
                 )
             elif self._sweep_to is None:
                 code = CAVEAT_PLANNED_WITHOUT_CV29
@@ -1420,7 +1430,7 @@ class _Collection:
                     f"whether or not CV{cv} selects the table, and speed_table_included "
                     f"says they are in the file, not that the decoder uses them. This is "
                     f"not the file a backup planned with CV{cv} would have written, so it "
-                    f"is not complete; back the decoder up again"
+                    f"is not complete. {_SECOND_BACKUP_NOTE}"
                 )
             else:
                 # A sweep reads its whole range whatever CV29 says: nothing
@@ -1441,8 +1451,8 @@ class _Collection:
             return
         self._notice(
             LATE_ANSWER_EVENT,
-            "; ".join(parts) + ". Nothing already decided was decided again - back the "
-            "decoder up again for a file planned with the value",
+            "; ".join(parts) + f". Nothing already decided was decided again. "
+            f"{_SECOND_BACKUP_NOTE}",
             {"answers": answers},
         )
 
