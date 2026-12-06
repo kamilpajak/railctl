@@ -3167,3 +3167,70 @@ would have completed both.
 - **Not that a second backup does better.** The remedy the tool names for a late `CV8` is to back
   the decoder up again. `CV8` missed its leading reads in h0, h1 and h2, and answered its first
   in h3; four backups do not give that a rate.
+
+## CV8 of the PIKO is rarely read as the first read of a session, and its rate drifts more than any session shape moves it — 2026-12-05/06, cause NOT established
+
+Three runs on the PIKO 52388 of the sections above, all on `main` at `a28e2c7`, read-only, the
+locomotive on the programming track, one `railctl cv read … --mode service --format json` per
+trial, 6 s between invocations. The logs are on the bench (`~/railctl-backups/cv8-*.log`), not in
+the repository.
+
+### `cv read` does not read in the order it was given
+
+`Station.cv_read_many` sorts its specs by page and CV number before anything goes on the wire
+(`src/railctl/station/programming.py`, `ordered = sorted(...)`), and `cv read` puts the rows back
+into request order for its output. The first CV in sorted order is read alone, in the
+invocation's first service session; the rest share one session. So `cv read 1,8,5,29` and
+`cv read 1,5,29,8` send the same thing: CV1 alone, then one session reading CV5, CV8, CV29 in
+that order. Nothing in the output shows the wire order or the session boundaries. **An experiment
+that varies a position by reordering the CV list varies nothing.** The second run below was
+designed that way and is recorded here for what it actually was.
+
+### The three runs
+
+| run | when | arm | command | on the wire | CV8 answered |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 12-05 17:58–18:06 | A | `cv read 8` | [8] | 2 / 12 |
+| 1 | | B | `cv read 1,5,8,29` | [1] \| [5, 8, 29] | 6 / 12 |
+| 2 | 12-05 23:03–23:11 | C | `cv read 1,8,5,29` | [1] \| [5, 8, 29] | 9 / 12 |
+| 2 | | D | `cv read 1,5,29,8` | [1] \| [5, 8, 29] | 8 / 12 |
+| 3 | 12-06 11:46–12:01 | S | `cv read 1,8` | [1] \| [8] | 1 / 16 |
+| 3 | | F | `cv read 1,8,29` | [1] \| [8, 29] | 2 / 16 |
+| 3 | | W | `cv read 1,7,8` | [1] \| [7, 8] | 5 / 16 |
+
+Arms alternated within each run (run 1 A/B, run 2 C-D-D-C, run 3 a rotated S-F-W square). A
+trial counts as answered when CV8's row had a value; a whole-command `decoder_no_ack` (exit 7,
+every CV of the invocation unanswered) counts as not answered. Every CV8 value read was `162`.
+
+The other CVs, same trials: run 1 B CV1 9/12, CV5 2/12, CV29 10/12; run 2 CV1 18/24, CV5 1/24,
+CV29 14/24; run 3 CV1 33/48, CV7 11/16, CV29 11/16. Every value agreed with the earlier reads
+(`CV1=3 CV5=200 CV7=21 CV29=14`).
+
+Run 3 was first started by mistake with no locomotive on the track: 25 invocations, all 25 ended
+`decoder_no_ack`, no value was produced. The station did not invent a reading for an empty track.
+
+### What the runs show
+
+- **Run 2 is 24 more replicates of run 1's B, not a position test.** C and D are identical on the
+  wire. Their spread (CV1 11/12 against 7/12) is the noise of one condition at n = 12.
+- **S and F agree (1/16, 2/16)**, as they must: up to the moment CV8's answer arrives, a one-CV
+  session and the first read of a shared session send the same telegrams with the same timing.
+  Reading CV8 and CV29 together through `cv_read_many` — which sorts CV8 first — cannot help CV8.
+- **A read ahead of CV8 in the same session helped at most a little.** W against S and F together
+  is 5/16 against 3/32 (Fisher p = 0.10).
+- **The rate drifts more than any shape moved it.** CV8 as the second read of a session answered
+  23/36 on the evening of 12-05 (runs 1 B and 2) and, as the second read again, 5/16 the next
+  morning (run 3 W). Over all arms of run 3, 8/48 against 23/36 (p ≈ 1e-5).
+
+### What this does NOT establish
+
+- **Not the cause of the drift.** Room temperature, the contact between wheels and rail, and the
+  decoder's own state were neither measured nor varied. The locomotive was taken off and put back
+  between runs 2 and 3.
+- **Not that the read ahead of CV8 matters.** p = 0.10 on 16 trials per arm.
+- **Not that CV5 is hard to read.** In runs 1 and 2 it was always the first read of the shared
+  session; position and identity were never separated. As the fifth read of a session in a
+  backup it answered once in three.
+- **Not that position within a session matters for any CV.** It has not been varied.
+- **Not that a different session gap would change anything.** The 3.0 s gap was measured on the
+  ZIMO and was the same in every trial here.
