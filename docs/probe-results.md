@@ -3112,11 +3112,33 @@ agree. `CV8 = 162` agrees with the vendor tool's one OK read of it (row 1 in the
 and with the railctl run of that section (`CV8=162` among its 53 reads). `CV3 = 150` has nothing
 on file to be compared with: it was a hole in h0 and in h1, and no logged read of it exists.
 
+### A fourth backup, with the default two passes — 2026-12-06
+
+h3: same locomotive and track, `feat/backup-retry-holes` `a4b3848`, no `--retry-passes`, so the
+default of two. 14:41:07 to 14:43:54, 167 s, exit 0, `summary.complete` `true`. The file and log
+are `piko-sm41-h3.json` and `piko-sm41-h3-run.log`.
+
+- **Leading reads.** `CV31` answered at once, `CV32` on its third session, `CV29` on its second,
+  and `CV8` answered `162` on its first, in time for the plan. The larger bound for `CV29` and
+  `CV8` was therefore not exercised.
+- **The plan was 35 CVs, not 80.** With `CV8 = 162` known, the plan is the NMRA catalog
+  (`catalog.family` `"nmra"`); the 45 PIKO-specific CVs h2 read unnamed were left out, listed in
+  `backup.vendor_catalog_withheld`. h2 read 80 only because its plan was made without a
+  manufacturer. All 35 of h3's CVs are among h2's 80.
+- **Fifteen holes, all filled, and the second pass was the last that could run.** The collection
+  left `CV1 3 4 6 7 9 17 22 28 34 37 38 39 46 106`. Pass 1 filled `CV7 9 22 28 34 37 46 106`,
+  pass 2 filled `CV1 3 4 6 17 38 39`.
+- **Every value equals h2's**, all 35.
+
+Together with h2: in one run of two the default would have left holes (h2: 2 after pass 2), and
+in the other it was exactly enough. Three passes would have changed neither outcome — h2's third
+pass filled nothing.
+
 ### What this does NOT establish
 
-- **Not a rate.** h2 is one run with passes, of one decoder, on one bench, on one day. Its third
-  pass filled nothing and its fourth filled two: nothing here says how many passes the next run
-  needs, or that four are enough.
+- **Not a rate.** h2 and h3 are two runs with passes, of one decoder, on one bench, on two days.
+  h2's third pass filled nothing and its fourth filled two, h3 needed exactly two: nothing here
+  says how many passes the next run needs, or that four are enough.
 - **Not whether it is the CV or its place in the run.** The read order is fixed, so a CV's number
   and its position in a session, and in the run, were never separated. Five CVs being holes twice
   and then answering does not say those CVs are harder to read.
@@ -3133,12 +3155,14 @@ on file to be compared with: it was a hole in h0 and in h1, and no logged read o
   a pass because of the time, the session, or nothing at all was not tested.
 - **Nothing about a sweep of this decoder.** No `--all` run of the PIKO exists. The only measured
   sweep is the reference ZIMO's ("CV1..CV1024 swept" above): 1023 answered, 1 did not.
-- **Not what six leading reads do.** `CV8` answered once, on a fourth read, and that read was
-  inside a shared session. No fourth, fifth or sixth one-CV session of `CV8` has ever been run,
-  and one-CV leading sessions went unanswered far more often than reads in shared sessions (10
-  of 16 against about 1 in 6; the section above also has fifteen single reads of `CV8` in a row
-  answering 0 of 15, with its own caveat). The larger bound the branch gives `CV29` and `CV8`
-  afterwards has not been run on the bench, so whether it gets `CV8` before the plan is made, or
-  only costs about 18 s more and ends incomplete as before, is not known.
+- **Not what six leading reads do.** In h2 `CV8` answered on a fourth read, and that read was
+  inside a shared session; in h3 it answered on its first. No fourth, fifth or sixth one-CV
+  session of `CV8` has ever been run, and one-CV leading sessions went unanswered far more often
+  than reads in shared sessions (10 of 16 against about 1 in 6; the section above also has
+  fifteen single reads of `CV8` in a row answering 0 of 15, with its own caveat). The larger
+  bound the branch gives `CV29` and `CV8` afterwards has not been exercised on the bench (h3 did
+  not need it), so whether it gets `CV8` before the plan is made, or only costs about 18 s more
+  and ends incomplete as before, is not known.
 - **Not that a second backup does better.** The remedy the tool names for a late `CV8` is to back
-  the decoder up again. `CV8` missed its leading reads in three backups of three.
+  the decoder up again. `CV8` missed its leading reads in h0, h1 and h2, and answered its first
+  in h3; four backups do not give that a rate.
