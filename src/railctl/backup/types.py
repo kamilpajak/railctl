@@ -57,10 +57,31 @@ class CvRecord:
     writer-side reason for a deliberate skip); it is never invented for an
     `ok` row by the mapping, though nothing forbids one.
 
-    `attempts` is stream-side metadata: how many reads the station tried
-    before giving up, when the error recorded it. The ndjson `cv` line
-    emits it; the file writer emits its explicit keys only, so it never
-    reaches a file row.
+    `attempts` and `retry_pass` are the row's provenance, and both reach the
+    file as OPTIONAL keys - absent from a row that was read once, which is
+    every row of every file written before they existed.
+
+    `attempts` is how many reads are known to stand behind the row: the
+    station layer's own repeats when its error recorded them, the sessions of
+    a leading read that was asked again, and one more for each extra pass
+    that re-read the CV. Written (`"attempts"`) when it is more than 1. For a
+    row that ANSWERED it is a lower bound - a result carries no count of the
+    station layer's own repeats.
+
+    `retry_pass` is which of a backup's extra passes over its unacknowledged
+    CVs last produced this row, counted from 1, and `None` for a row of the
+    normal collection. The ndjson stream emits it as `pass` on every re-read
+    line; the file writes `"pass"` only on a row that holds a VALUE, where it
+    means "the pass that accepted this value".
+
+    **A value with a `pass` is a single read.** It was not acknowledged when
+    the CV was first read, it was acknowledged once, later, and that one
+    answer was taken; nothing read it a second time to confirm it. On the one
+    bench run that has such values (docs/probe-results.md, "A backup with
+    extra passes read all 80") every one that an earlier backup also held
+    agreed with it; that is one run, and it does not bound how often a late
+    value is wrong. The same holds for a leading read whose `attempts` is
+    above 1 and that has no `pass`.
     """
 
     cv: int
@@ -70,6 +91,7 @@ class CvRecord:
     value: int | None = None
     detail: str | None = None
     attempts: int | None = None
+    retry_pass: int | None = None
 
     def __post_init__(self) -> None:
         if self.status is ReadStatus.OK and self.value is None:
@@ -97,7 +119,7 @@ class Caveat:
     message: str
 
 
-#: The one caveat this tool writes today. A CV row that answered `0` is
+#: The caveat about what a row can prove. A CV row that answered `0` is
 #: recorded exactly like a CV that genuinely holds zero, because on this
 #: hardware the two are indistinguishable - docs/probe-results.md, "What is
 #: still open", is explicit that no read can settle it and that it applies at
@@ -120,6 +142,49 @@ SWEEP_CAVEATS: Final[tuple[Caveat, ...]] = (
     ),
 )
 
+
+#: The two caveats that say a file's SET was planned without a value the plan
+#: hangs on. A backup reads CV29 (which curated set) and CV8 (which catalog,
+#: which names) before it plans; when one of them is not acknowledged then and
+#: answers only on a later pass over the unacknowledged CVs, the value is in
+#: its row - and the set that was read, and the names the rows carry, were
+#: decided without it. Every row of such a file can be `ok` and it is still
+#: not the file a backup planned WITH the value would have written.
+#:
+#: Unlike `CAVEAT_ZERO_IS_NOT_PROOF`, these two make the document incomplete:
+#: `BackupDocument.summary["complete"]` is false while either is present. That
+#: is the one channel every consumer already reads - the backup's exit, the
+#: stream's summary line, `restore`'s refusal of an incomplete file - and it
+#: is in the file, so the reader who has only the file can tell.
+#:
+#: What an OLDER reader does with such a file follows from that and is meant:
+#: it recomputes `complete` from the rows alone, finds `true` against a stored
+#: `false`, and rejects the file as inconsistent. A tool that cannot know why
+#: a file is not clean refuses it rather than treating it as clean.
+CAVEAT_PLANNED_WITHOUT_MANUFACTURER: Final[str] = "planned_without_manufacturer"
+CAVEAT_PLANNED_WITHOUT_CV29: Final[str] = "planned_without_cv29"
+PLANNING_CAVEAT_CODES: Final[frozenset[str]] = frozenset(
+    {CAVEAT_PLANNED_WITHOUT_MANUFACTURER, CAVEAT_PLANNED_WITHOUT_CV29}
+)
+
+#: One clause per planning caveat, for a report that has to say WHY a file with
+#: no hole in it is not complete - the backup's own incomplete report and
+#: `restore`'s refusal both read them here, so the two cannot word one fact
+#: two ways. Prose, free to be reworded; the codes above are the contract.
+PLANNING_GAP_SUMMARIES: Final[dict[str, str]] = {
+    CAVEAT_PLANNED_WITHOUT_MANUFACTURER: (
+        "its set was planned and its rows were named without CV8 (manufacturer), which "
+        "answered only on an extra pass"
+    ),
+    CAVEAT_PLANNED_WITHOUT_CV29: (
+        "its set was planned without CV29, which answered only on an extra pass, so it "
+        "holds the speed-table CVs whether or not the decoder uses the table"
+    ),
+}
+
+#: The other two members of `BackupDocument.incomplete_reasons`.
+INCOMPLETE_HOLES: Final[str] = "holes"
+INCOMPLETE_INTERRUPTED: Final[str] = "interrupted"
 
 #: `summary`'s fixed key order. The reader compares a file's stored summary
 #: against the recomputed one key by key, tolerating extra keys, because
@@ -147,7 +212,8 @@ class BackupDocument:
     fixed order: `interrupted` is absent from a file a run wrote to the end and
     `true` in the partial file a Ctrl-C leaves behind, and `caveats` is
     absent unless the document has something to say about what its rows can
-    prove.
+    prove - or about what its set was planned without, which makes the
+    document incomplete (`PLANNING_CAVEAT_CODES`).
 
     `page_known` is absent (and `True` here) when CV31 and CV32 were both
     read, and `false` in the file when at least one of them never answered.
@@ -179,11 +245,35 @@ class BackupDocument:
     page_known: bool = True
 
     @property
+    def planning_gaps(self) -> tuple[str, ...]:
+        """The `PLANNING_CAVEAT_CODES` this document carries, in file order:
+        the leading values its set was planned without."""
+        return tuple(caveat.code for caveat in self.caveats if caveat.code in PLANNING_CAVEAT_CODES)
+
+    @property
+    def incomplete_reasons(self) -> tuple[str, ...]:
+        """Why `summary["complete"]` is false, as stable tokens in a fixed
+        order; empty exactly when it is true. `"holes"` (a `no_response` or
+        `error` row), `"interrupted"`, then each planning caveat's own code.
+        One composition for every consumer - the backup's incomplete report
+        and `restore`'s refusal both publish this tuple as `details.reasons`.
+        """
+        reasons: list[str] = []
+        if any(r.status in (ReadStatus.NO_RESPONSE, ReadStatus.ERROR) for r in self.cvs):
+            reasons.append(INCOMPLETE_HOLES)
+        if self.interrupted:
+            reasons.append(INCOMPLETE_INTERRUPTED)
+        reasons.extend(self.planning_gaps)
+        return tuple(reasons)
+
+    @property
     def summary(self) -> dict[str, object]:
         """Counts derived from the rows. `complete` is `no_response == 0 and
-        error == 0 and not interrupted` - a `skipped` row is a recorded
-        decision, not a hole, so skips never make a file incomplete; an
-        interrupted run is not complete by definition, whatever its rows say.
+        error == 0 and not interrupted` and no planning caveat - a `skipped`
+        row is a recorded decision, not a hole, so skips never make a file
+        incomplete; an interrupted run is not complete by definition, whatever
+        its rows say, and neither is one whose set was planned without CV8 or
+        CV29 (`PLANNING_CAVEAT_CODES`).
         Both the writer (which stores this) and the reader (which recomputes
         and compares it) go through this one property, so the stored
         `complete` of an interrupted file is false on both sides."""
@@ -196,9 +286,5 @@ class BackupDocument:
             "no_response": counts[ReadStatus.NO_RESPONSE],
             "error": counts[ReadStatus.ERROR],
             "skipped": counts[ReadStatus.SKIPPED],
-            "complete": (
-                counts[ReadStatus.NO_RESPONSE] == 0
-                and counts[ReadStatus.ERROR] == 0
-                and not self.interrupted
-            ),
+            "complete": not self.incomplete_reasons,
         }

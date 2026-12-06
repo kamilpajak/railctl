@@ -1900,3 +1900,68 @@ def test_service_read_many_hands_every_outcome_to_on_result_in_order(bench_facto
         (8, True, False),
         (250, True, True),
     ]
+
+
+# -- how long a read took, when it did not answer ---------------------------------
+
+
+def test_a_read_that_is_not_acknowledged_says_how_long_it_took(bench_factory, monkeypatch):
+    """`CvResult.elapsed` times a read that answered. A read that did not is
+    timed on the same clock from the same start - the moment its telegram
+    went out, after any session gap - so the two numbers mean one thing and
+    the cost of an unanswered read can be taken from a run.
+
+    It rides on the error as an attribute and stays out of `details`: the
+    error envelope of `cv read` is not changed by this.
+    """
+    bench = bench_factory(capabilities=make_capabilities(z21_cv_opcodes=True))
+    bench.expect(STATUS_REQUEST, reply=STATUS_POWER_ON)
+    for cv in (7, 8):
+        bench.expect(cmd_z21_cv_read(cv), reply=ACK)
+    bench.expect(cmd_track_power_on(), reply=ACK)
+    bench.expect(STATUS_REQUEST, reply=STATUS_POWER_ON)
+
+    outcomes_by_cv = {7: NoAck(), 8: CvValue(raw_cv=8, value=145, ident=0x14, z21_form=True)}
+    seconds = {7: 1.9, 8: 1.6}
+
+    def fake_await_result(matcher, **kwargs):
+        bench.clock.advance(seconds[matcher.cv])
+        return outcomes_by_cv[matcher.cv]
+
+    monkeypatch.setattr(bench.station.programmer, "await_result", fake_await_result)
+
+    unanswered, answered = bench.station.programmer.service_read_many([7, 8])
+
+    assert isinstance(unanswered.error, DecoderNoAckError)
+    assert unanswered.error.elapsed == pytest.approx(1.9)
+    assert answered.result is not None
+    assert answered.result.elapsed == pytest.approx(1.6)
+    assert "elapsed" not in unanswered.error.details
+
+
+def test_a_single_read_that_is_not_acknowledged_is_timed_too(bench_factory, monkeypatch):
+    bench = bench_factory(capabilities=make_capabilities(z21_cv_opcodes=True))
+    bench.station.programmer._session_history_unknown = False
+    _script_read_and_clean_exit(bench, cmd_z21_cv_read(8))
+
+    def fake_await_result(matcher, **kwargs):
+        bench.clock.advance(1.8)
+        return NoAck()
+
+    monkeypatch.setattr(bench.station.programmer, "await_result", fake_await_result)
+
+    with pytest.raises(DecoderNoAckError) as caught:
+        bench.station.programmer.service_read(8)
+    assert caught.value.elapsed == pytest.approx(1.8)
+
+
+def test_an_error_carries_no_elapsed_time_until_someone_times_it():
+    """`elapsed` is an attribute the station layer sets, never part of
+    `details`: nothing about the published envelope depends on it. Kept here,
+    beside the reads that set it, and not in tests/unit/test_exit_codes.py -
+    that file is the one the exit-code canary run skips."""
+    from railctl.errors import RailctlError
+
+    assert RailctlError("x").elapsed is None
+    assert DecoderNoAckError("x", cv=8).elapsed is None
+    assert "elapsed" not in RailctlError("x").details

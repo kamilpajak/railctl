@@ -8,6 +8,108 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Added
 
+- **`backup` reads its unacknowledged CVs again before it calls them holes:
+  `--retry-passes N`.** After the normal collection the command makes up to 4 extra passes
+  over the CVs that ended `no_response` because no acknowledgement came, re-reading only
+  those, in the same shared service sessions as the first reads. `--retry-passes` takes 0
+  to 5; 0 turns the passes off. Each pass re-reads every CV still unacknowledged, so the
+  bound is the set: a run in which most CVs are not acknowledged takes up to passes + 1
+  times as long.
+  - **What was measured - one decoder, one bench** (PIKO 52388; docs/probe-results.md,
+    "A backup with extra passes read all 80"). Without passes, two backups of its 80
+    curated CVs left 13 and 14 rows
+    unacknowledged, about one in six, and CV3, CV5, CV7, CV8 and CV57 were
+    holes in both. One run with `--retry-passes 5` started from 12 holes: pass 1 asked 12
+    and filled 9, pass 2 asked 3 and filled 1, pass 3 asked 2 and filled none, pass 4
+    asked 2 and filled both - 80 of 80, the four passes taking about 54 s of a 280 s run.
+    A second run, with two passes, started from 15 holes and filled 8 and then the last
+    7. **The default is 4, for the curated set and for `--all`:** the smallest number
+    that would have completed both runs; three would have changed neither. Two runs do
+    not say how many passes the next one needs, and a run that ends with holes says so. No sweep of that decoder
+    exists; the only measured sweep (the reference ZIMO) had 1 unacknowledged CV in 1024.
+  - **Two runs get no pass at all**, and `backup.holes_retried` then says `passes: 0`
+    with the reason in `stopped` and the holes under `not_reread`. One in which not one
+    CV answered (`stopped: "nothing_answered"`): that is an empty or unseated
+    programming track. And one whose collection itself ended a group of reads on a bench
+    fault - a short circuit, a busy station, a dead link, a session that would not close
+    (`stopped` is that code, or `"not_attempted"`): the station layer opens no further
+    session after those, and a pass would be one.
+  - **What is not asked again:** a row that is `no_response` for total silence, an
+    `error` row, a `skipped` row, the CVs of an unknown index page - and CV31/CV32
+    themselves, whose late answer could only turn a file "complete" with its indexed CVs
+    still unread. The main track is left out: POM makes its own attempts inside each read.
+  - **A CV that never acknowledges stays a hole.** CV100 on the reference ZIMO is read
+    once more per pass and is `no_response` afterwards as before; the run still ends
+    `backup_incomplete` with the same exit code.
+  - **Visible on every channel.** A re-read row carries its `attempts` (the human line
+    says `[2 attempts]`). One warning, `backup.holes_retried`, gives `passes`,
+    `max_passes`, `retried`, `filled` (`cv`, `pass`, `attempts`) and `unanswered` (`cv`,
+    `attempts`), plus `failed` and `stopped` when a pass met something other than a
+    missing acknowledgement - which ends the passes and leaves the rows as they were.
+    `unanswered` holds only CVs a pass really read again; one whose re-read met another
+    failure is under `failed` alone, and one no pass reached is under `not_reread`.
+  - **In ndjson a re-read is a line of its own type, `cv_reread`.** `cv` lines are what
+    they were: exactly `total` of them, each CV once, so the last `cv` line is still the
+    last CV the collection completed. Every re-read is a `cv_reread` line after them,
+    with the fields of a `cv` line plus `pass` (from 1) and `attempts`. The row the file
+    holds for a CV is its last line of either type, and `summary` counts those rows - a
+    consumer that ignores the new type can therefore tally more `no_response` than the
+    summary reports. `railctl schema` says so in the option's help.
+  - **CV29 and CV8 get up to 6 leading reads before the plan is made** (CV31 and CV32
+    keep 3), each in its own session and reported by `backup.singleton_retried` as
+    before. The set and the names hang on these two, and in three backups of the PIKO
+    CV8 was never acknowledged in its leading reads (one session in the first, three in
+    each of the other two); the one time it then answered was its fourth read, inside a
+    session shared with other re-reads. Six one-CV sessions have not been run on the
+    bench: whether they get CV8 before the plan is made is not known.
+  - **A CV29 or CV8 that still answers only on a pass is recorded, not applied - and
+    the backup is then not complete.** Its row gets the value and nothing already
+    decided is decided again: the rows keep their names and sources, `catalog.family`
+    stays `"unknown"`, the speed-table CVs stay in the file, and the `decoder` block,
+    which is built from the rows, carries a late CV8. The run ends `backup_incomplete`
+    (same exit code as any incomplete backup) with every row `ok`, and says why in
+    **`details.reasons`** - new on `backup.incomplete` and on the `backup_incomplete`
+    error: `"holes"`, `"planned_without_manufacturer"`, `"planned_without_cv29"`.
+    The ndjson `summary` line of an incomplete backup carries the same list as
+    `reasons` (absent on a complete run), and `railctl schema` publishes the values on
+    the `backup_incomplete` and `restore_file_incomplete` rows.
+    `backup.late_answer_not_applied` names each decision and its `caveat`, and
+    `backup.vendor_catalog_withheld` then carries `late_manufacturer_id`. A sweep's late
+    CV29 decided nothing and changes nothing.
+  - **Backup file: two new caveat codes, and they make the file incomplete.** A file
+    planned without CV8 or CV29 carries `planned_without_manufacturer` or
+    `planned_without_cv29` in its existing `caveats` array, and its `summary.complete`
+    is `false` whatever its rows say, so the file tells a later reader by itself. An
+    older railctl recomputes `complete` from the rows alone and rejects such a file as
+    inconsistent (`backup_file`) rather than taking it for a clean one.
+  - **Backup file: optional row keys `attempts` and `pass`.** `attempts` is how many
+    reads stand behind the row, written when it is more than 1; `pass` is the extra pass
+    that accepted the row's value. A row read once carries neither, so a file without a
+    repeated read is byte for byte what it was. A value with a `pass` is a single read:
+    nothing read it a second time to confirm it.
+  - **`restore` and these files.** `restore` refuses a file planned without CV8 or CV29
+    as incomplete (`restore_file_incomplete`, now with `details.reasons`; the same list
+    is on `restore.file_incomplete`) unless `--allow-incomplete` is given - so
+    **`--allow-incomplete` changed meaning**: it used to waive holes only, and now also
+    waives a set planned without CV8 or CV29; its help, both error summaries and
+    restore's exit meaning say "incomplete" where they said "with holes". With it: a
+    late CV29's speed-table rows are written back like any other row on a ZIMO, and on
+    any other make the file is refused regardless (the warning used to promise the ZIMO
+    ending to every decoder); a late ZIMO CV8's
+    unnamed rows are written as ZIMO's CVs without `--include-sweep`, because restore
+    goes by the decoder's live CV8 and not by a row's `source`; a late CV8 of any other
+    make is refused regardless, as every decoder that is not a ZIMO is. The two backup
+    warnings said "restore accepts this file" for all of these and now say what happens.
+  - **`elapsed_ms` on an unacknowledged row.** The ndjson `cv` and `cv_reread` lines of a
+    service-mode read that ended without a value now carry `elapsed_ms`, timed like an
+    answered read's (from the moment its telegram went out), so what an unanswered read
+    costs can be taken from a run. A read nobody timed carries none.
+  - An `--all` sweep gets the passes too: its confirmation question says they can
+    lengthen the run, and each pass announces itself on stderr (`sweep: pass 1 of at most
+    2 over N unacknowledged CVs, about ... more`), so a `--yes` run says it as well. The
+    question no longer says "most CV numbers answer nothing": it states what the one
+    measured sweep did.
+
 - **`decoder_no_ack` says who said it: `details.no_ack_source`.** `"station"` when the
   command station sent `61 13`; `"inferred"` when railctl decided it, because the station
   kept answering `61 11` (ready, no result stored) until the wait gave up and never sent
@@ -206,10 +308,9 @@ All notable changes to this project are documented in this file. The format foll
 
 - **`backup` no longer aborts when CV31, CV32, CV29 or CV8 is not acknowledged.** These
   four are read first, one at a time, and a `decoder_no_ack` on any of them used to end
-  the run before a file existed - on a decoder that acknowledges about half its reads,
-  most runs. Now:
-  - The read is asked again, up to 3 times in service mode, each in its own session after
-    the session gap. Every repeat is reported: warning (and ndjson `event`)
+  the run before a file existed. Now:
+  - The read is asked again, in service mode up to 3 times for CV31 and CV32 and up to 6
+    for CV29 and CV8, each in its own session after the session gap. Every repeat is reported: warning (and ndjson `event`)
     **`backup.singleton_retried`** with `details: {cv, attempts, answered}`; the ndjson
     `cv` line and the human row carry the attempt count for that row. The warning is also
     in the error envelope of a run that one of these reads then stopped for another reason
