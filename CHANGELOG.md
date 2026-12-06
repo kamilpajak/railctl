@@ -9,7 +9,7 @@ All notable changes to this project are documented in this file. The format foll
 ### Added
 
 - **`backup` reads its unacknowledged CVs again before it calls them holes:
-  `--retry-passes N`.** After the normal collection the command makes up to 2 extra passes
+  `--retry-passes N`.** After the normal collection the command makes up to 4 extra passes
   over the CVs that ended `no_response` because no acknowledgement came, re-reading only
   those, in the same shared service sessions as the first reads. `--retry-passes` takes 0
   to 5; 0 turns the passes off. Each pass re-reads every CV still unacknowledged, so the
@@ -22,9 +22,10 @@ All notable changes to this project are documented in this file. The format foll
     holes in both. One run with `--retry-passes 5` started from 12 holes: pass 1 asked 12
     and filled 9, pass 2 asked 3 and filled 1, pass 3 asked 2 and filled none, pass 4
     asked 2 and filled both - 80 of 80, the four passes taking about 54 s of a 280 s run.
-    **With the default of 2, two holes would have remained in that run.** The default
-    stays 2, for the curated set and for `--all`: one run does not say how many passes
-    the next one needs, and a run that ends with holes says so. No sweep of that decoder
+    A second run, with two passes, started from 15 holes and filled 8 and then the last
+    7. **The default is 4, for the curated set and for `--all`:** the smallest number
+    that would have completed both runs; three would have changed neither. Two runs do
+    not say how many passes the next one needs, and a run that ends with holes says so. No sweep of that decoder
     exists; the only measured sweep (the reference ZIMO) had 1 unacknowledged CV in 1024.
   - **Two runs get no pass at all**, and `backup.holes_retried` then says `passes: 0`
     with the reason in `stopped` and the holes under `not_reread`. One in which not one

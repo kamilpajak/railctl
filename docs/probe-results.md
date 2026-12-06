@@ -3048,8 +3048,8 @@ session.
 | 4 | 2 | 2 | `CV28 130` | none |
 | 5 | not run | | | |
 
-80 of 80, exit 0. **With two passes, the default, `CV28` and `CV130` would have remained
-`no_response`.** They were acknowledged on their fifth read.
+80 of 80, exit 0. **With two passes, the default at the time, `CV28` and `CV130` would have
+remained `no_response`.** They were acknowledged on their fifth read.
 
 From the wall-clock stamps of the h2 log: the last row of the collection is at 15:41:53.194, the
 first re-read row at 15:41:59.227, the last at 15:42:47.279. A row is stamped when its read
@@ -3132,7 +3132,8 @@ are `piko-sm41-h3.json` and `piko-sm41-h3-run.log`.
 
 Together with h2: in one run of two the default would have left holes (h2: 2 after pass 2), and
 in the other it was exactly enough. Three passes would have changed neither outcome — h2's third
-pass filled nothing.
+pass filled nothing. The default was raised to four after this run, the smallest number that
+would have completed both.
 
 ### What this does NOT establish
 

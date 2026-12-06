@@ -3,9 +3,9 @@
 Measured on one PIKO decoder on this station (docs/probe-results.md,
 "A backup with extra passes read all 80"): two backups of its 80 curated CVs
 left 13 and 14 rows unacknowledged,
-about one in six, and five CVs were holes in both. The one run made
-with extra passes filled its 12 holes in four passes; two passes would have
-left two. After the normal collection the command therefore makes a bounded
+about one in six, and five CVs were holes in both. Of the two runs made with
+extra passes, one filled its 12 holes in four passes, its third filling
+nothing, and the other its 15 in exactly two. After the normal collection the command therefore makes a bounded
 number of extra passes over the CVs that ended `no_response` for want of an
 acknowledgement, and only those. What is pinned here:
 
@@ -223,7 +223,7 @@ def test_the_default_number_of_passes_is_small_and_published():
     assert BACKUP_RETRY_PASSES_OPT.default == HOLE_PASSES
     assert BACKUP_RETRY_PASSES_OPT in command_meta("backup").options
     # The values CHANGELOG and the help state, not only their relation.
-    assert (HOLE_PASSES, HOLE_PASSES_MAX) == (2, 5)
+    assert (HOLE_PASSES, HOLE_PASSES_MAX) == (4, 5)
     assert f"0 to {HOLE_PASSES_MAX};" in BACKUP_RETRY_PASSES_OPT.help
 
 

@@ -911,7 +911,7 @@ BACKUP_PAGE_OPT = Option(
 #: The default and the ceiling of `--retry-passes`. They live here, not in
 #: `commands/backup.py`, only because this module cannot import a command; the
 #: reasoning for both numbers is beside `HOLE_PASSES` there.
-BACKUP_RETRY_PASSES_DEFAULT: Final[int] = 2
+BACKUP_RETRY_PASSES_DEFAULT: Final[int] = 4
 BACKUP_RETRY_PASSES_MAX: Final[int] = 5
 #: The warning that summarises the passes. Named here because the option's
 #: help quotes it, and `commands/backup.py` emits it under this same constant.

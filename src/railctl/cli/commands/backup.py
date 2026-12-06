@@ -373,29 +373,30 @@ PLAN_SINGLETON_READS: Final[int] = 6
 #: How many extra passes a backup makes over the CVs that ended `no_response`
 #: for want of an acknowledgement, re-reading only those (`--retry-passes`).
 #:
-#: Two, for the curated set and for `--all` alike. What stands behind the
+#: Four, for the curated set and for `--all` alike. What stands behind the
 #: number is one decoder on one bench (PIKO 52388; docs/probe-results.md,
-#: "A backup with extra passes read all 80"), and nothing here predicts what a
-#: pass will fill:
+#: "A backup with extra passes read all 80" and "A fourth backup, with the
+#: default two passes"), and nothing here predicts what a pass will fill:
 #:
 #: - Without passes, two backups of the 80 curated CVs left 13 and 14 rows
 #:   unacknowledged, about one in six. ("About half" is the vendor tool's
 #:   figure for eight single reads of CV7 and CV8, not a rate for a backup.)
 #:   CV3, CV5, CV7, CV8 and CV57 were holes in both, where chance would share
 #:   2.3; that is one pair of runs and shows nothing about those CVs.
-#: - The one run WITH passes (2026-12-05, `--retry-passes 5`) started from 12
-#:   holes. Pass 1 asked 12 and filled 9; pass 2 asked 3 and filled 1; pass 3
-#:   asked 2 and filled none; pass 4 asked 2 and filled both. 80 of 80, and
-#:   pass 5 did not run.
+#: - h2 (2026-12-05, `--retry-passes 5`) started from 12 holes. Pass 1 asked
+#:   12 and filled 9; pass 2 asked 3 and filled 1; pass 3 asked 2 and filled
+#:   none; pass 4 asked 2 and filled both. 80 of 80, and pass 5 did not run.
+#: - h3 (2026-12-06, the then default of two) started from 15 holes. Pass 1
+#:   filled 8, pass 2 the last 7. 35 of 35.
 #:
-#: So in the only run there is, this default would have left 2 holes, and it
-#: took 4 passes to fill everything. Two is kept all the same, and not because
-#: any arithmetic says it is enough: one run does not say how many passes the
-#: next one needs (its third pass filled nothing and its fourth filled two),
-#: the first two passes filled 10 of the 12, and a run that ends with holes
-#: says so and names the option. No sweep of that decoder exists; the only
-#: measured `--all` sweep, of the reference ZIMO, had 1 unacknowledged CV in
-#: 1024, so for a sweep the number is the curated one, not a measured one.
+#: Four is the smallest number that would have completed both runs. Three
+#: would have changed neither: h2's third pass filled nothing. That is two
+#: runs, not a rate, and four is not claimed to be enough for the next one; a
+#: run that ends with holes says so and names the option. Passes past the
+#: second cost time only when holes are left after it (in h2 about 25 s). No
+#: sweep of that decoder exists; the only measured `--all` sweep, of the
+#: reference ZIMO, had 1 unacknowledged CV in 1024, so for a sweep the number
+#: is the curated one, not a measured one.
 #:
 #: What it costs follows the holes. A pass reads each remaining hole once,
 #: `SERVICE_BATCH_SIZE` to a session. In that run the four passes - 19
