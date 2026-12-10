@@ -32,12 +32,14 @@ file, for example to pick the programming mode for `cv read --mode auto`. `--no-
 the probe without writing anything.
 
 For `--mode auto` to read on the programming track, run `doctor` with the track powered (or
-with `--power-on`), with `--address`, and with the decoder on the programming track. Without
-a powered track and an address, the POM-read check stays unknown and `auto` tries POM first,
-which costs several seconds of silence per call on this station. `--no-programming-track`
-skips the service-mode checks and records them as unknown, not as absent; until `doctor`
-runs again with the decoder on the programming track, `auto` has no service-mode fallback
-and `cv read` and `backup --all` refuse with an error that says to run `doctor`.
+with `--power-on`), with `--address`, and with the decoder on the programming track. Each
+run is merged into the saved file: a check this run skipped keeps what an earlier run
+measured. If no run has measured POM read, `auto` tries POM first, which costs several
+seconds of silence per call on this station. `--no-programming-track` skips the
+service-mode checks and reports them as unknown, not as absent. If no run has proven a
+service-mode encoding, `backup --all` refuses with an error that says to run `doctor`, and
+`cv read` does the same only once POM read is recorded as unavailable; until then it keeps
+trying POM.
 
 `railctl --help`, `railctl <command> --help` and `railctl schema` never open the port.
 
@@ -54,7 +56,7 @@ and `cv read` and `backup --all` refuse with an error that says to run `doctor`.
 | `function F [STATE]` | F0-F28, a number or an alias such as `light`; `on`, `off` or `toggle`, default `on` |
 | `monitor` | Decode broadcasts and railctl's own traffic until Ctrl-C or `--limit N` |
 | `cv read CVSPEC...` | Read CVs by number, range (`3-8`), list (`1,3,29`) or catalog name (`accel_rate`) |
-| `cv write CV VALUE` | Write one CV, programming track by default, read back unless `--no-verify` |
+| `cv write CV VALUE` | Write one CV, programming track by default, read back unless `--no-verify`; a `--track main` write is never read back |
 | `backup` | Save decoder CVs to a `railctl/backup/v1` JSON file |
 | `restore FILE` | Write a backup back to a ZIMO decoder on the programming track |
 | `diff FILE [FILE2]` | Compare a backup with the live decoder, or two backups offline |
@@ -111,10 +113,12 @@ not answer that question.
 sends speed 0 to `--address`. `railctl power resume` is the release, and it is a separate
 command on purpose: an emergency stop holds the station's refresh buffer and never clears
 it, so the release is the moment stored speeds start locomotives. Run it with the layout in
-view. While the layout is held or the track is off, `drive` and `function` send nothing and
-fail with `track_power`, so `power resume` comes before them.
+view. While the layout is held or the track is off, `function` and `drive` with a speed
+above 0 send nothing and fail with `track_power`, so `power resume` comes before them.
+`drive 0` is always sent.
 
-`railctl doctor --power-on` follows the same order and also leaves the layout held.
+`railctl doctor --power-on` energises a dead track in the same order and leaves it held. A
+track that is already live is left as found.
 `doctor --measure-status-bits` is the exception: it holds the whole layout for one telegram
 and then releases it, so run it only on a live track with nothing held.
 
@@ -126,15 +130,16 @@ stderr. `--format` takes `human`, `json` or `ndjson`, and `--json` is an alias f
 the command's result, for example `railctl/cv-read/v1`. `monitor` in `ndjson` writes one
 object per line and always ends with a `summary` line, including on Ctrl-C.
 
-A failure is written to stderr as one `railctl/error/v1` object; `railctl schema --format
-json` describes its fields.
+With `--format json` or `ndjson`, a failure is written to stderr as one `railctl/error/v1`
+object, whose fields `railctl schema --format json` describes. In `human` format the same
+failure is plain `error:` lines, followed by any `warning:`, `hint:` and `try:` lines.
 
 | Exit | Meaning |
 | --- | --- |
 | 0 | Success |
 | 1 | Internal error, a railctl bug |
 | 2 | Usage error, or a confirmation was needed and nobody could answer it |
-| 4 | The named target is not there |
+| 4 | No port found: `auto` matched nothing, or the named device does not exist |
 | 7 | Transient; retrying may succeed |
 | 8 | Partial: some steps completed and a later one failed |
 | 9 | Failed for a real reason; `error.code` says which |
@@ -154,7 +159,9 @@ A value comes from the flag, then the environment (`RAILCTL_TARGET`, `RAILCTL_AD
 `RAILCTL_FORMAT`, `RAILCTL_VERBOSE`; `NO_COLOR` is honoured), then
 `$XDG_CONFIG_HOME/railctl/config.toml` (default `~/.config/railctl/config.toml`), then the
 built-in default. The file accepts only `target`, `address` and `verbose`; a malformed file,
-an unknown key or a bad value is a usage error (exit 2) naming the file, line and key.
+an unknown key, or a value of the wrong type is a usage error (exit 2) naming the file, line
+and key. The content of `target` is checked only when a command connects, and that error
+does not point at the file.
 
 `cv read`, `cv write`, `backup` and `restore` can ask for confirmation. `--yes` answers yes;
 any answer other than `y` or `yes` at the prompt ends the run as `aborted` (exit 130).
@@ -184,13 +191,14 @@ the second platform starts at unknown, never at no.
 macOS is the bench this tool was written on. Linux was first measured on 2026-10-14, and
 later sessions ran there through December 2026, all under WSL2 with the station forwarded by
 usbipd. `railctl version` answers XpressNet 4.0 and command station id `0x12` over the
-`-if02` path. Bare-metal Linux has not been tested. Under usbipd the first exchange after
-each attach answered `61 80`, a Transfer Error; the handshake resends once after a 50 ms
-gap, which was enough on that bench. Why the station needs the gap is not established, and a
+`-if02` path. Bare-metal Linux has not been tested. On 2026-10-14 the first exchange after a
+fresh usbipd attach answered `61 80`, a Transfer Error, each of the few times it was tried;
+the handshake resends once after a 50 ms gap, which was enough on that bench. Why the
+station needs the gap, and whether the attach is the trigger, is not established, and a
 resend that is itself unanswered still fails.
 
-The automated suite runs on Linux in CI with no station attached, so it tests port discovery
-and not the port. Every hardware number here comes from one bench and one operator and cannot
+The automated suite runs on Linux in CI with no station attached. It tests port discovery
+and the serial code against a pseudo-terminal, never against the station. Every hardware number here comes from one bench and one operator and cannot
 be re-run from this repository. `docs/probe-results.md` has the request and reply bytes for
 each claim, and where this README disagrees with it, the README is wrong.
 
